@@ -2,6 +2,162 @@
 
 All notable changes. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.0.0] - 2026-12-09
+
+Bug fixes from a review of the whole addon, less work per frame, and new API: status signals, render
+size queries and more latency statistics. No setting was removed. Behaviour that changes for
+existing projects: DLSS reports "active" only while frames are really upscaled, a frame-rate limit
+between 0 and 10 is raised to 10 instead of being rejected, DLSS is refused on the Mobile renderer,
+and Frame Generation needs `fg/mode` On at startup, the runtime's Frame Generation files and the
+default render thread model.
+
+### Verification
+
+- C++ unit tests: 173 passed, 0 failed.
+- The full engine suite (`python tests/run_all.py`) on the development machine, a GTX 1080:
+  "16 suites passed, 0 failed, 3 skipped (3 allowed)", 2026-12-09. Among them: reflex 62 checks
+  (58 under the separate render thread), the upscaler suites with the reference upscaler (34 / 38 /
+  8 / 3 checks, the new life cycle 22 and pipeline failure 6), the runtime install (25 Python tests,
+  46 dialog checks), the validation layer with nothing caused by the addon, portable 10, package 8.
+  The three allowed skips: Godot's own D3D12 crash on this machine, its crash with a second native
+  window under the separate render thread, and "Auto across a resize" (the display is 1024x768).
+- Reflex really runs on that machine; DLSS and Frame Generation do not. The DLSS / Frame Generation
+  changes below are covered by unit tests of their decision logic and by code review, and have
+  **not been re-run on an RTX GPU since 0.3.0**: the present markers for `sl.pcl` in Frame
+  Generation mode, the startup permit depending on the runtime files, `eOff` when upscaling stops,
+  the corrected camera constants, the carried history reset, the `DLSSGStatus` texts, the HUD-less /
+  UI images resolved only while Frame Generation is requested, the cached optimal render size, the
+  refusal under a separate render thread, and the Quadro classification. What to run on an RTX GPU
+  is listed in `docs/ISSUES.md` #4. Every DLSS and Frame Generation result in the documentation is
+  from 0.3.0.
+
+### Added
+
+- Signals on the `LatencyUpscaling` singleton, emitted on the main thread only when the value
+  changed: `reflex_status_changed(status)`, `dlss_status_changed(active, status)`,
+  `frame_generation_status_changed(active, status)`, `render_size_changed(render_size,
+  target_size)`.
+- `get_render_size()`, `get_target_size()`, `get_render_scale()` (the last upscaled frame; 0x0, 0x0
+  and 1.0 while nothing is upscaled; no lock, no engine call) and `get_dlss_render_size(quality,
+  target_size)` (NVIDIA's ratio table, for a settings menu).
+- `get_latency_stats()`: `sim_start_to_gpu_end_median_ms`, `_p95_ms`, `_max_ms`,
+  `present_end_to_gpu_start_ms`, `frame_interval_pairs`, `sleeps`, `sleeps_skipped`,
+  `sleep_timeouts`.
+- `get_status()`: `reflex.requested_mode` and `reflex.mode_raised_for_frame_generation`;
+  `upscaling.viewport_taken_over`, `upscaling.failed`, `upscaling.dlss_frames.carried_resets`;
+  `upscaling.frame_generation.permitted`, `available`, `reason`, `gpu_architecture`,
+  `driver_version`. The hook's reason names a device that was created for an instance the layer
+  did not see.
+- Frame Generation status texts for every `DLSSGStatus` bit (several joined, unknown bits with
+  their value, the minimum size for "resolution too low"), and
+  `get_frame_generation_status()` reasons for a run that did not prepare Frame Generation (which
+  setting was off at startup, the missing runtime files, the renderer).
+- Demo: DLSS mode, Frame Generation and multiplier controls; controls of a feature that cannot run
+  are disabled and the status lines follow the new signals.
+- The NVIDIA runtime dialog is offered once per project on a machine at editor start while the
+  runtime is missing (not only when the plugin gets enabled), never in headless or export runs;
+  cancelling it stops a running download and removes it; licence texts that failed to load are
+  fetched again when it opens again.
+- `bin/nvidia/` gets a `.gitignore` (`*`) and an empty `.gdignore` from both installers.
+- `tools/package.py` refuses to package when `plugin.cfg`, the addon README's `Version:` line or
+  the changelog heading do not match `LU_VERSION`.
+- Tests: `tests/upscaler_lifecycle_run.gd` (two suites in `tests/run_all.py`: the life cycle, and
+  a forced pipeline failure through the debug fault `upscaler_pipeline`), the frame-rate limit with
+  a minimised window and the new statistics in `tests/reflex_tests.gd`, the reinstall, lock and
+  cancel paths of the runtime install, new C++ unit tests (camera constants, the fallback frame
+  limiter, the suspended-sleep retry, the present hooks, the Frame Generation permit and status
+  texts), three new mutations in `tests/run_mutations.py`, and a check that the Frame Generation
+  file list in `src/dlss/runtime_files.h` is the manifest's `fg_files`.
+
+### Changed
+
+- **"Active" means frames are being upscaled.** `is_dlss_active()` and `"active (...)"` hold only
+  while the render thread upscaled a frame within the last few iterations. Otherwise the status is
+  `off:` with a reason that is never empty: "starting", "no 3D camera in the main viewport", "the
+  main viewport is not being rendered", disabled, Auto below 1920x1080, or a failure.
+- **DLSS needs the Forward+ renderer.** With the Mobile renderer (no temporal upscaler slot) the
+  NVIDIA runtime is no longer loaded and the status is "unavailable: DLSS needs the Forward+
+  renderer". Reflex works on Forward+ and Mobile as before.
+- `reflex/fps_limit` / `reflex_fps_limit`: a value between 0 and 10 is raised to 10 (with a
+  warning) instead of being rejected; fractional limits are offered in steps of 0.1.
+- **Frame Generation permit.** It now also needs, at startup: `fg/mode` On, DLSS enabled, the
+  Forward+ renderer and every Super Resolution and Frame Generation file in the runtime folder.
+  Otherwise Frame Generation is not prepared, Reflex keeps its `VK_NV_low_latency2` path (before,
+  a permitted Frame Generation without the runtime left the player without Reflex), and the status
+  says what is missing.
+- Frame Generation is refused under Godot's separate render thread ("unavailable: Frame Generation
+  needs the default render thread model").
+- Frame Generation is requested only while DLSS really upscales frames, so it switches off in a
+  menu without a 3D camera and on again afterwards.
+- Reflex mode Off is applied as On while Reflex runs through `sl.reflex` for Frame Generation
+  (NVIDIA requires Reflex with DLSS-G); `reflex_mode` still reads what was set.
+- A suspended Reflex sleep (three timeouts in a row) is retried with one real sleep every 5 s and
+  resumes when the driver answers; before, only a new window swapchain resumed it.
+- Windows exports carry the NVIDIA runtime only for x86_64 presets and only while
+  `general/enabled` and `dlss/enabled` are on; the export check also warns when the plugin is
+  disabled and the runtime is not installed.
+- Both runtime installers fail closed without the lock file (or with a lock that pins nothing, or
+  one for another repository), verify the staged files as they lie on disk, and replace an
+  installed runtime as one set with rollback when a file is locked.
+- `tools/rtx_remote.py`: the remote folder (`root`) has no default any more, and the example
+  configuration uses placeholders; `docs/RTX_WINDOWED_RUNS.md` uses the same placeholder path.
+
+### Fixed
+
+- Upscaler: Auto follows the window again after a resize (a stale target size no longer decides);
+  giving the viewport back forces Godot to re-configure its render buffers (a project that itself
+  uses FSR2 at the upscaler's scale got a frozen 3D image); a permanent failure on the render
+  thread (no pipeline, missing inputs eight frames in a row) gives the viewport back instead of
+  reporting "active" with an image nobody writes; a scaling mode or scale the game sets during the
+  takeover is kept and restored; no engine calls per frame without a backend.
+- DLSS: after a frame DLSS did not evaluate (no job, or a failed evaluation) the next evaluation
+  resets the history, so a camera cut that fell into the gap is not blended over.
+- Frame Generation: the camera's near, far, field of view and aspect are derived from Godot's
+  depth-corrected projection (`Projection`'s getters returned a negative near, far equal to near
+  and a negative aspect for it) and the camera axes are sent as unit vectors; `eOff` is sent when
+  upscaling stops without a further evaluation (DLSS-G kept interpolating stale frames);
+  PRESENT_START / PRESENT_END are sent to `sl.pcl` around the present through a pass-through hook;
+  "Quadro RTX 4000 / 5000 / 6000 / 8000" (Turing) are no longer taken for RTX 40 / 50 series; a
+  HUD-less or UI texture RID the game freed is not looked up every frame (an engine error each
+  time), and neither is looked up while Frame Generation is off.
+- Reflex: the frame-rate limit holds in frames without a Reflex sleep (a minimised window ran
+  uncapped); the timeout counter shared between the sleeping thread and the swapchain re-creation
+  is atomic; an error during a suspended sleep's retry disables the sleep for good, as any other
+  error; Reflex through Streamline reports "active" by what the device does, not by the mode.
+- Latency statistics: frame intervals are averaged only over reports with consecutive present IDs
+  (a missing report counted as one double interval).
+- Layer: the presenting-device state is reset when that device is destroyed, so a re-created
+  device is patched and reported again and the optical-flow queue remap ends; the optical-flow
+  queue drop is restricted to a dedicated single-queue family without the graphics bit (a queue the
+  host renders with is never removed); `fg/multiplier` is range-checked before its conversion to an
+  integer (inf, nan or a huge value was undefined behaviour); when the import table cannot be
+  patched the reason says so instead of "unsupported build".
+- NVIDIA runtime: a file that could not be written completely (a full disk) is detected; the
+  acceptance record's timestamp has the same form from both installers; leftovers of an
+  interrupted download or install are removed.
+
+### Performance
+
+- Reflex, per frame: the marker, present and submit paths take no mutex (relaxed atomic counters);
+  the present and submit patches use storage inside the patch object for up to eight swapchains or
+  submissions (no heap allocation); `vkGetLatencyTimingsNV` is called once into a fixed array
+  instead of twice with a scratch allocation; in the default thread model render begin and end are
+  called directly instead of through `call_on_render_thread` with a new `Callable` each; the Reflex
+  device is fetched once per iteration.
+- Layer: every hooked call reads the layer through a plain pointer (no function-local init
+  guard); `vkCmdPushConstants` without the compute stage (every push of Godot's draw lists)
+  returns before the marker interceptor's lock; at the marker the tracked state is moved, not
+  copied.
+- Upscaler: `slDLSSGetOptimalSettings` is asked once per output size and mode instead of every
+  frame (and not again from `get_status()`); the root viewport's render target is fetched once per
+  takeover (with a separate render thread that call waits for that thread); the camera's
+  compositor is compared by reference at `frame_pre_draw` and its effect list checked once per
+  iteration; the status for the signals is compared as one serial number per frame, the Reflex and
+  Frame Generation texts every 15 frames.
+- NVIDIA runtime dialog: the archive is hashed once instead of once per check.
+
+No benchmark was run for these changes; the numbers in the README are from earlier versions.
+
 ## [0.3.0] - 2026-10-03
 
 Phase 3: DLSS Frame Generation and Multi Frame Generation. Verified on an RTX 5080 (driver 591.86):

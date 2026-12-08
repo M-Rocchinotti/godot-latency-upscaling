@@ -230,6 +230,19 @@ class FetchTests(unittest.TestCase):
         listed = re.findall(r'L"([^"]+\.dll)"', source)
         self.assertEqual(sorted(listed), sorted(self.m["super_resolution_files"]))
 
+    def test_the_frame_generation_files_checked_by_the_addon_are_the_manifests(self) -> None:
+        # The startup permit (dlss::fg_files(), src/dlss/runtime_files.h) looks for exactly the
+        # manifest's "fg_files": with one of them missing Frame Generation is not prepared.
+        header = (ROOT / "src" / "dlss" / "runtime_files.h").read_text(encoding="utf-8")
+        body = re.search(r"fg_files\(\)\s*\{(.*?)\n\}", header, re.DOTALL)
+        self.assertIsNotNone(body, "fg_files() not found in src/dlss/runtime_files.h")
+        listed = re.findall(r'L"([^"]+\.dll)"', body.group(1))
+        self.assertEqual(sorted(listed), sorted(self.m["fg_files"]))
+        self.assertEqual(len(listed), len(set(listed)))
+        # No DLL is named in the header outside that list, and the two sets do not overlap.
+        self.assertEqual(sorted(re.findall(r'L"([^"]+\.dll)"', header)), sorted(listed))
+        self.assertFalse(set(listed) & set(self.m["super_resolution_files"]))
+
     def test_the_export_list_carries_the_frame_generation_dlls(self) -> None:
         fg = ["sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlssg.dll"]
         # Listed as the Frame Generation set, shipped with Windows exports, and among the fetched files.

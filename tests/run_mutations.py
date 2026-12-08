@@ -48,6 +48,8 @@ PROJECT_ID = "src/dlss/project_id.cpp"
 FILL = "src/godot/velocity_fill.cpp"
 RUNTIME_GD = "addons/latency_upscaling/nvidia_runtime.gd"
 FETCH = "tools/fetch_nvidia_sdk.py"
+CAMERA = "src/upscale/camera_constants.h"
+LIMITER = "src/reflex/frame_limiter.h"
 
 # (name, file, original text, mutated text, suite: "unit", "export" (tests/run_export.py) or a
 # tests/run_all.py --only word)
@@ -92,18 +94,18 @@ MUTATIONS = [
     ("ll2: swapchain without latency mode", LL2,
      "\tlatency_.latencyModeEnable = VK_TRUE;", "\tlatency_.latencyModeEnable = VK_FALSE;", "unit"),
     ("ll2: submissions not tagged", LL2,
-     "\t\tcopies_[i].pNext = &tags_[i];\n", "", "unit"),
+     "\t\tcopies_[i].pNext = &tags[i];\n", "", "unit"),
     ("ll2: present ID not attached", LL2,
      "\tinfo_.pNext = &id_info_;\n", "", "unit"),
     # --- engine level, caught by the Godot suites ---
     ("reflex: extension not requested", REFLEX,
      "\trequest.add_extension(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);\n", "", "reflex"),
     ("reflex: sleep never called", SINGLETON,
-     "\tdevice->sleep();\n", "", "reflex"),
+     "\tconst bool slept = device->sleep();\n", "\tconst bool slept = false;\n", "reflex"),
     ("reflex: SIMULATION_END never sent", SINGLETON,
      "\tconst uint64_t frame_id = sequencer.end_simulation();", "\tconst uint64_t frame_id = 0;", "reflex"),
     ("reflex: present ID repeated (validation layer)", LL2,
-     "\tids_[index] = present_id;", "\tids_[index] = 1;", "validation"),
+     "\tids[index] = present_id;", "\tids[index] = 1;", "validation"),
     # --- the reviewer's round-1/round-2 mutations, verbatim (dlss_review/r2/extra_mutations.py) ---
     ("R1 every window's swapchain gets latency mode (fake driver)", REFLEX,
      "\t\tif (tracked_surface_ != VK_NULL_HANDLE && info->surface != tracked_surface_) {", "\t\tif (false) {", "unit"),
@@ -123,7 +125,7 @@ MUTATIONS = [
      "\t\tis_main = !L.main_device_created;", "\t\tis_main = true;", "reflex"),
     # --- own ---
     ("lock: present-lock waits never counted", REFLEX,
-     "\t\tcounters_.present_lock_waits_over_1ms++;\n", "", "unit"),
+     "\t\thot_.present_lock_waits_over_1ms.fetch_add(1, std::memory_order_relaxed);\n", "", "unit"),
     ("sleep: reported sleep time excludes vkLatencySleepNV", REFLEX,
      "	const double slept_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sleep_start).count();",
      "	const double slept_ms = 0.0;", "unit"),
@@ -157,10 +159,10 @@ MUTATIONS = [
      "\tsubstituted_.fetch_add(1, std::memory_order_relaxed);\n}",
      "\tsubstituted_.fetch_add(1, std::memory_order_relaxed);\n\tnext_.dispatch(command_buffer, x, y, z);\n}", "upscaler"),
     ("interceptor: host state not re-bound", INTERCEPTOR,
-     "\trestore(command_buffer, state);\n\tif (!recorded) {", "\t(void)state;\n\tif (!recorded) {", "unit"),
+     "\trestore(command_buffer, state);\n\t{\n", "\t{\n", "unit"),
     ("interceptor: state not re-bound before a declined dispatch (review r4)", INTERCEPTOR,
-     "\trestore(command_buffer, state);\n\tif (!recorded) {",
-     "\tif (recorded) {\n\t\trestore(command_buffer, state);\n\t}\n\tif (!recorded) {", "unit"),
+     "\trestore(command_buffer, state);\n\t{\n",
+     "\tif (recorded) {\n\t\trestore(command_buffer, state);\n\t}\n\t{\n", "unit"),
     ("interceptor: dynamic offsets dropped on re-bind", INTERCEPTOR,
      "\t\t\t\tstatic_cast<uint32_t>(bind.dynamic_offsets.size()),", "\t\t\t\t0u,", "unit"),
     ("interceptor: marker still tracked after another compute pipeline", INTERCEPTOR,
@@ -183,8 +185,8 @@ MUTATIONS = [
     ("dlss: recorder evaluates without the job", "src/dlss/dlss_recorder.cpp",
      "\tif (job == 0 || slot.job != job || provider_ == nullptr ||", "\tif (provider_ == nullptr ||", "unit"),
     ("dlss: a failed evaluation drops the marker dispatch", "src/dlss/dlss_recorder.cpp",
-     "\t\tstats_.failed++;\n\t\tstats_.last_error = error;\n\t\treturn false;",
-     "\t\tstats_.failed++;\n\t\tstats_.last_error = error;\n\t\treturn true;", "unit"),
+     "\t\tstats_.last_error = error;\n\t\treset_owed_ = true;\n\t\treturn false;",
+     "\t\tstats_.last_error = error;\n\t\treset_owed_ = true;\n\t\treturn true;", "unit"),
     ("device patch: private data not prepended", PATCH,
      "\t\t\trequest_bit(nullptr, &prepend_private_data);", "\t\t\t(void)prepend_private_data;", "unit"),
     ("device patch: queues always from the first capable family", PATCH,
@@ -213,7 +215,7 @@ MUTATIONS = [
     ("cuts: a camera switch keeps the history", UPSCALER,
      "snap.camera_serial != view.camera_serial, snap.cut_thresholds);", "false, snap.cut_thresholds);", "upscaler"),
     ("cuts: the new camera is only tracked after its first frame", UPSCALER,
-     "\tif (Window *root = tree != nullptr ? tree->get_root() : nullptr) {\n\t\ttrack_camera(root);\n\t}",
+     "\tif (Window *root = tree != nullptr ? tree->get_root() : nullptr) {\n\t\ttrack_camera(root, false); // update() verifies the effect list once per iteration\n\t}",
      "\t(void)tree;", "upscaler"),
     ("cuts: reset_dlss_history() ignored", "src/godot/upscaler.h",
      "\tvoid reset_history() { request_reset(ResetReason::Api, -1); }", "\tvoid reset_history() {}", "upscaler"),
@@ -258,6 +260,17 @@ MUTATIONS = [
     ("loader override: the host keeps the real loader", DISPATCH,
      "\t\t\t\tcomplete = from_override = fill_next(L.loader_override, next, commands, commands_complete);",
      "\t\t\t\tcomplete = from_override = false;", "validation"),
+    # --- 1.0.0: Frame Generation's camera constants, the fallback frame limiter, the optical-flow drop ---
+    ("camera constants: near and far swapped", CAMERA,
+     "\tout.z_near = 1.0f + an != 0.0f ? bn / (1.0f + an) : 0.0f;\n\tconst float z_far = an > 0.0f ? bn / an : CAMERA_FAR_UNBOUNDED;",
+     "\tout.z_near = an > 0.0f ? bn / an : 0.0f;\n\tconst float z_far = 1.0f + an != 0.0f ? bn / (1.0f + an) : CAMERA_FAR_UNBOUNDED;",
+     "unit"),
+    ("frame limiter: a wait is added to a frame the Reflex sleep paced", LIMITER,
+     "\tif (reflex_slept || interval_us == 0 || last_frame_start_us == 0) {",
+     "\tif (interval_us == 0 || last_frame_start_us == 0) {", "unit"),
+    ("device patch: the optical-flow drop ignores the graphics bit", PATCH,
+     " || (properties.queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0 ||\n\t\t\t\t\tproperties.queueCount != 1) {",
+     " ||\n\t\t\t\t\tproperties.queueCount != 1) {", "unit"),
 ]
 
 

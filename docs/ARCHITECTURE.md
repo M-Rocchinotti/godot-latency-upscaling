@@ -2,8 +2,8 @@
 
 How the addon gets NVIDIA features into a stock Godot 4.7 without engine changes, and how it
 stays out of the way when it cannot. Phase 1 implements the Vulkan hook layer and NVIDIA Reflex;
-Phase 2 adds DLSS Super Resolution / DLAA (section 7); Phase 3 (Frame Generation) will build on the
-same layer. The research behind every design decision, with file and line references into Godot
+Phase 2 adds DLSS Super Resolution / DLAA (section 7); Phase 3 adds DLSS Frame Generation on the
+same layer (section 8, `docs/PHASE3_FG.md`). The research behind every design decision, with file and line references into Godot
 4.7.2, Streamline and the DLSS SDK, is in the separate research document (`RESEARCH.md` of the
 research phase); this file references it as "research §x".
 
@@ -53,7 +53,9 @@ next to the executable, no environment variables and no registry entries.
 | `src/vk/marker_interceptor.cpp` | Phase 2: replaces a marker compute dispatch in Godot's command buffer, re-binds Godot's state | yes |
 | `src/reflex/reflex_ll2.cpp` | Reflex via `VK_NV_low_latency2`: sleep, markers, timings, swapchain / present / submit | |
 | `src/reflex/frame_sequencer.cpp` | Frame IDs and marker order rules | yes |
-| `src/reflex/latency_stats.cpp` | Frame reports to averages | yes |
+| `src/reflex/latency_stats.cpp` | Frame reports to averages, median / p95 / maximum | yes |
+| `src/reflex/frame_limiter.h` | The frame-rate limit in frames without a Reflex sleep | yes |
+| `src/reflex/sl_reflex_device.cpp` | Phase 3: Reflex through Streamline's `sl.reflex` / `sl.pcl`, the frame token, the present-marker hooks | yes |
 | `src/core/settings.cpp` | Settings layers and validation | yes |
 | `src/dlss/jitter.cpp` | Phase 2: Godot's camera jitter reproduced on the CPU | yes |
 | `src/dlss/upscaler_provider.h` | Phase 2: interface of the DLSS backend, evaluation inputs | |
@@ -61,7 +63,9 @@ next to the executable, no environment variables and no registry entries.
 | `src/dlss/streamline.cpp` | Phase 2: Streamline 2.14.1 (load, signature, `slInit`, evaluation); the chain feature | builds in the tests, runs only with NVIDIA's runtime |
 | `src/dlss/dlss_recorder.cpp` | Phase 2: the marker recorder that has DLSS evaluate | yes |
 | `src/dlss/gpu_precheck.cpp`, `runtime_files.cpp` | Phase 2: GPUs before Godot's instance; the runtime folder | |
-| `src/upscale/quality.cpp` | Phase 2: quality modes, scaling ratios, Auto, presets | yes |
+| `src/upscale/quality.cpp` | Phase 2: quality modes, scaling ratios, Auto, presets, the output size a decision uses | yes |
+| `src/upscale/camera_constants.h` | Phase 3: near / far / field of view / aspect from Godot's depth-corrected projection | yes |
+| `src/dlss/fg_feature.cpp` | Phase 3: Frame Generation capability, startup permit reasons, availability, status texts | yes |
 | `src/upscale/upscale_feature.cpp` | Phase 2: the upscaler's `VulkanFeature` (`VK_KHR_push_descriptor`), native objects' lifetime | yes |
 | `src/upscale/native_reference.cpp` | Phase 2: the reference upscaler recorded natively (push descriptors) | yes |
 | `src/godot/upscaler.cpp` | Phase 2: the FSR2 slot takeover, jitter, the reference backend, the marker | |
@@ -77,7 +81,7 @@ next to the executable, no environment variables and no registry entries.
 | `enabled` setting (addon config, project setting, `GODOT_LATENCY_UPSCALING_DISABLE=1`) | no hook: "disabled by ..." |
 | Godot major.minor is 4.7 | no hook: "Godot x.y.z is not supported" (4.8 may change the internals the hook relies on) |
 | No `RenderingServer` exists yet | no hook, dormant: "loaded after the Vulkan device was created; restart" (the editor loads a freshly added addon at run time) |
-| godot.exe imports `LoadLibraryA/W/ExA/ExW` from a DLL | no hook: "unsupported build" |
+| godot.exe imports `LoadLibraryA/W/ExA/ExW` from a DLL, and its import table can be patched | no hook: "unsupported build" when none of the four is imported, "could not patch the host's import table: ..." with the first problem (PE format, memory protection) otherwise |
 
 Installation patches every import slot of those four functions in `godot.exe` (the official
 4.7.2 build imports `LoadLibraryA`, `LoadLibraryW`, `LoadLibraryExW` from `KERNEL32.dll` and
@@ -118,6 +122,13 @@ and the swapchain functions through `vkGetDeviceProcAddr`
 Handles are associated with their device through the loader's dispatch key (the first pointer
 of every dispatchable handle; a device and its queues share it).
 
+The first device created through the layer is the presenting one; later ones are local devices and
+pass through. When the presenting device is destroyed (`vkDestroyDevice`), the layer resets that
+state: the next `vkCreateDevice` is the presenting one again (patched and reported), the
+optical-flow queue remap of the old device ends, and the status no longer shows the old handle and
+extension lists. A device created for an instance the layer did not see being created is passed
+through untouched, and the status says so.
+
 ### 3.3 Device creation
 
 `hook_CreateDevice` gathers the physical device's properties, extension list and the two
@@ -137,6 +148,13 @@ create info Godot's call continues with:
 If `vkCreateDevice` fails with the patch, it is retried unpatched and the features are told they
 are unavailable ("created without them"). The host never sees a failure the addon caused.
 
+Frame Generation only (`drop_optical_flow_queue`, section 8): the host's queue entry for the
+optical-flow family is removed from the forwarded create info, because Streamline's interposer adds
+its own there. The drop is restricted to a **dedicated, single-queue** family: the family has
+`VK_QUEUE_OPTICAL_FLOW_BIT_NV`, no graphics bit (a queue the host renders or presents with is never
+removed) and exactly one queue (only then do the two entries collide), and only the first such
+family is dropped (the `vkGetDeviceQueue` remap covers one family).
+
 ### 3.4 Safety net
 
 | Situation | Behaviour |
@@ -147,9 +165,10 @@ are unavailable ("created without them"). The host never sees a failure the addo
 | Non-NVIDIA GPU, driver without `VK_NV_low_latency2` (or only its revision 1, whose `vkGetLatencyTimingsNV` has another signature), no `VK_KHR_present_id`, no timeline semaphores | the device is created exactly as Godot asked (no extension added); status names what is missing |
 | Loader lacks an export the layer needs | the host gets the real loader: pure pass-through |
 | Device or swapchain creation fails with the addon's additions | retried without them (a swapchain without `oldSwapchain`, which the failed call retired) |
-| The sleep semaphore is not signalled within 250 ms three frames in a row | sleep suspended until the window swapchain is re-created; markers continue; status "markers only, sleep stopped: ..." |
+| The sleep semaphore is not signalled within 250 ms three frames in a row | sleep suspended; markers continue; status "markers only, sleep stopped: ...". While suspended, one real sleep is attempted every 5 s (`SLEEP_RETRY_INTERVAL`): when the driver signals again the sleep resumes, otherwise the retry costs one timeout per interval. A re-created window swapchain resumes it too |
 | `vkLatencySleepNV` or the wait returns an error | sleep disabled for the session, markers continue |
 | No present since the last sleep (minimised window, frame not drawn) | no sleep that frame |
+| A frame-rate limit is set and the Reflex sleep did not run (the two rows above, a disabled sleep, a swapchain without latency mode) | the addon waits itself, until the previous frame's scheduled start plus the interval (`reflex/frame_limiter.h`); nothing is ever added to a sleep that did run |
 | Editor process | Reflex off by default (`enable_in_editor`): the layer only passes calls through |
 
 "Pass-through" is tested, not assumed: `tests/run_all.py` renders a frame without the addon, with
@@ -199,7 +218,7 @@ Vulkan 1.2; Godot's instance requests 1.2, so on current drivers it is core).
 | `vkSetLatencyMarkerNV` | see 4.2 | the present ID is the frame ID |
 | `VkPresentIdKHR` | `vkQueuePresentKHR` | ID of the window's swapchain = frame ID; 0 ("none") for other windows |
 | `VkLatencySubmissionPresentIdNV` | `vkQueueSubmit` of the Reflex device | only between RENDERSUBMIT_START and _END of a frame; lets the driver attribute the frame's GPU work |
-| `vkGetLatencyTimingsNV` | singleton `get_latency_stats()` / `get_latency_reports()` | the driver keeps the last 64 frames |
+| `vkGetLatencyTimingsNV` | singleton `get_latency_stats()` / `get_latency_reports()` | the driver keeps the last 64 frames; one call into a fixed array of 64 reports (no count query first, no allocation), the driver returns how many it wrote |
 
 ### 4.2 Marker placement
 
@@ -211,11 +230,11 @@ rendering_server_default.cpp`) and where each call goes:
 | end of iteration N-1: GDExtension `frame` callback | `LatencyUpscaling::on_frame()` | SIMULATION_END(N-1) if frame N-1 never drew, then **sleep**, then SIMULATION_START(N), INPUT_SAMPLE(N) |
 | OS run loop: `DisplayServer::process_events()` | | input sampled inside the simulation region |
 | iteration N: physics, `process_frame`, scripts | | simulation |
-| `RenderingServer::draw()` emits `frame_pre_draw` (main thread) | `on_frame_pre_draw()` | [TRIGGER_FLASH(N) on a left click] SIMULATION_END(N); queues `on_render_frame_begin(N)` on the render thread |
-| render thread, before `_draw()` | `on_render_frame_begin(N)` | RENDERSUBMIT_START(N) |
+| `RenderingServer::draw()` emits `frame_pre_draw` (main thread) | `on_frame_pre_draw()` | [TRIGGER_FLASH(N) on a left click] SIMULATION_END(N); default thread model: RENDERSUBMIT_START(N) right here (`_draw()` follows on this thread); separate render thread: queues `on_render_frame_begin(N)` on the render thread |
+| render thread, before `_draw()` (separate render thread only) | `on_render_frame_begin(N)` | RENDERSUBMIT_START(N) |
 | `vkQueueSubmit` (`RenderingDevice::_execute_frame`) | queue hook | submissions tagged with N |
 | `vkQueuePresentKHR` (same call chain, right after the submit) | present hook | RENDERSUBMIT_END(N), PRESENT_START(N), present with ID N, PRESENT_END(N) |
-| GDExtension `frame` callback (end of iteration N), first | `on_frame()` queues `on_render_frame_end(N)` behind `_draw(N)` | RENDERSUBMIT_END(N) only if no present sent it (a draw without present) |
+| GDExtension `frame` callback (end of iteration N), first | `on_frame()`: default thread model: the sequencer's render end is called directly (the draw and its present are over); separate render thread: queues `on_render_frame_end(N)` behind `_draw(N)` | RENDERSUBMIT_END(N) only if no present sent it (a draw without present) |
 
 Justification, against the NVIDIA Reflex SDK Integration Guide (v1.6, §3.4.2, §3.5.1.2) and the
 NVIDIA-RTX/godot fork (branch `worktree-dlss-fg-reflex`):
@@ -237,9 +256,12 @@ NVIDIA-RTX/godot fork (branch `worktree-dlss-fg-reflex`):
   model is a queue flush. A frame that never draws (low-processor mode without changes) gets its
   SIMULATION_END before the next sleep, so every frame is well-formed.
 - **RENDERSUBMIT_START**: "at the start of the render submission region … where actual Vulkan
-  runtime API calls are being made". Posted with `RenderingServer.call_on_render_thread`, it
-  runs immediately before `_draw()` on whatever thread renders (the main thread by default, the
-  render thread in the separate-thread model), with the frame ID captured at `frame_pre_draw`, as
+  runtime API calls are being made". It goes out immediately before `_draw()` on whatever thread
+  renders: in the default thread model that is the main thread, so it is sent directly from the
+  `frame_pre_draw` handler (which thread model runs is asked once at startup,
+  `RenderingServer.is_on_render_thread()`; no `Callable` per frame); in the separate-thread model it
+  is posted with `RenderingServer.call_on_render_thread`. Either way it carries the frame ID
+  captured at `frame_pre_draw`, as
   the guide recommends for engines whose simulation and render threads count frames separately.
   The fork emits it at the end of `RendererCompositorRD::begin_frame` (same point, `_draw()`'s
   first call).
@@ -247,8 +269,8 @@ NVIDIA-RTX/godot fork (branch `worktree-dlss-fg-reflex`):
   submission happens in `RenderingDevice::_execute_frame` directly before the present, so the
   marker goes out in the present hook, before PRESENT_START. The fork emits it at the start of
   `RendererCompositorRD::end_frame`, i.e. before that final `vkQueueSubmit`; ours encloses it.
-  For a draw without a present, the frame callback queues the end behind that frame's `_draw()`
-  on the render thread. `frame_post_draw` is not used: with a separate render thread Godot
+  For a draw without a present, the frame callback sends the end after that frame's `_draw()`
+  (directly in the default thread model, queued on the render thread in the separate one). `frame_post_draw` is not used: with a separate render thread Godot
   defers it to the main thread, where it can arrive while the next frame is already rendering.
 - **PRESENT_START / PRESENT_END**: "just before the runtime Present call" / "as soon as the
   runtime Present call returns": immediately around the loader's `vkQueuePresentKHR` in the
@@ -295,6 +317,12 @@ GTX 1080 (Pascal), driver 582.28, Windows 10 19045, HAGS on. The numbers are in 
   (`reflex/ll2_patches.cpp`) rather than by run-time checks.
 - A minimised window presents nothing: the addon then skips the sleep (the driver itself did
   not block in that case; one sleep per presented frame follows the guide's "once per frame").
+  With a frame-rate limit set, the addon waits out the rest of the interval itself in such a
+  frame, so the limit still holds (`tests/reflex_tests.gd`: a 30 fps limit gives 30 to 40 ms per
+  frame with the window minimised and the sleep skipped).
+- A suspended sleep (three timeouts in a row) is retried with one real sleep every 5 s and resumes
+  when the driver signals again; unit-tested with a fake driver and an injected clock
+  (`test_reflex_ll2.cpp`).
 - The D3D12 / Compatibility refusal (the hook installs but never sees a Vulkan loader request, so
   it does nothing and the status names the driver) is verified by code review and by the
   `HIDE`/environment fallback tests that drive the same status path. The end-to-end D3D12 run in
@@ -352,18 +380,30 @@ with the plumbing also tested on the GTX 1080 through a reference upscaler.
 ### 7.1 The FSR2 slot
 
 Godot 4.7 has no API to replace its temporal upscaler, but its FSR2 mode does everything an
-upscaler needs from the renderer (`src/godot/upscaler.cpp`):
+upscaler needs from the renderer (`src/godot/upscaler.cpp`). That mode only exists in the
+**Forward+** renderer (in the Mobile renderer `renderer_viewport.cpp` falls back to bilinear
+scaling), so with any other renderer no upscaler backend is configured, NVIDIA's runtime is not
+loaded at all and the status is "unavailable: DLSS needs the Forward+ renderer"; Reflex does not
+depend on the renderer. Without a backend `Upscaler::update()` returns at once: not a single engine
+call per frame.
 
 1. **Main thread**, end of every iteration: the root viewport runs in `SCALING_3D_MODE_FSR2` at the
    quality mode's scale, so Godot computes the render size, the Halton jitter (`8 * ratio^2`
    phases), the mip bias (`log2(scale)` plus the viewport's own) and switches its TAA off. With
-   DLSS the scale comes from Streamline's optimal render size (`slDLSSGetOptimalSettings`): Godot
+   DLSS the scale comes from Streamline's optimal render size (`slDLSSGetOptimalSettings`, asked
+   once per output size and mode and cached, not every frame): Godot
    truncates `target * scale` per axis (`renderer_viewport.cpp`), so the width matches exactly and
    the height can be one pixel off (inside DLSS's render-size range); DLAA is exactly 1. The
    current camera gets a `POST_TRANSPARENT` `CompositorEffect` with `needs_motion_vectors`, merged
    with its own or the WorldEnvironment's compositor (restored on shutdown). The camera is tracked
    at `frame_pre_draw`, before the frame renders, so a camera made current during processing is
-   upscaled from its first frame (and the end of the iteration checks again).
+   upscaled from its first frame (and the end of the iteration checks again). The output size the
+   decision uses (which mode Auto stands for, the scale) is the render buffers' target size of the
+   last upscaled frame while the root viewport still has the size it had then, and the root
+   viewport's size otherwise (`upscale::decision_target_size`), so Auto follows the window again
+   after a resize. A scaling mode or scale the game sets on the root viewport during the takeover is
+   adopted as the project's own value: the upscaler keeps its slot, and that value is what a
+   give-back restores.
 2. **Render thread**, the frame after Godot (re)configures the render buffers (FSR2 runs once): a
    takeover queued behind that frame's draw re-configures them identically but with
    `SCALING_3D_MODE_METALFX_TEMPORAL`, which is "no upscaler" on Vulkan
@@ -383,7 +423,23 @@ upscaler needs from the renderer (`src/godot/upscaler.cpp`):
    post-effects addon's cut detection; the distance is larger because DLSS reprojects translation
    with the motion vectors and a needless reset costs a frame of anti-aliasing. The status counts
    resets by reason (`upscaling.history_resets`, `last_reset_reason`).
-5. **Motion for the sky** (`src/godot/velocity_fill.cpp`). In the FSR2 slot Godot clears velocity to
+5. **Active, idle, give-back.** "Active" (`is_dlss_active()`, `"active (...)"`) means frames are
+   really being upscaled: the render thread publishes a count of upscaled frames and the last
+   frame's sizes, and the main thread counts as active only while that count advanced within the
+   last three iterations after a takeover. Otherwise the viewport may still be taken over but the
+   status is `off:` with the reason: "starting", "no 3D camera in the main viewport", "the main
+   viewport is not being rendered", "disabled (dlss/enabled is off)", "Auto: output below
+   1920x1080, where NVIDIA recommends DLSS off", or "the upscaler failed and was switched off: ...".
+   The viewport is given back (the project's scaling mode and scale restored, the camera's
+   compositor restored) when DLSS is disabled, when Auto means off, at shutdown, and on a permanent
+   failure on the render thread (the pipeline cannot be created, or the render buffers lack an input
+   eight frames in a row): then Godot renders the 3D scene itself again instead of showing an image
+   nobody writes. A give-back forces Godot to re-configure the render buffers: `Viewport`'s and
+   `RenderingServer`'s setters return early for an unchanged value, so when the project's own mode
+   is the FSR2 mode the viewport is already in (FSR2 at scale 1 and DLAA, for instance), the mode
+   takes a detour over bilinear first; without it the 3D image froze. Tested by
+   `tests/upscaler_lifecycle_run.gd`.
+6. **Motion for the sky** (`src/godot/velocity_fill.cpp`). In the FSR2 slot Godot clears velocity to
    (-1, -1) and FSR2 reconstructs the motion of every pixel no geometry wrote from its depth and the
    camera matrices (`render_forward_clustered.cpp:2229-2239`, `motion_vector_inc.glsl`). After the
    takeover the opaque pass clears velocity to 0 instead, so the sky and the background claimed to
@@ -422,12 +478,20 @@ known layouts. Instead of hooking Godot's render graph, the addon lets the graph
    natively; they must be in place before Godot resolves its functions, i.e. at CORE
    initialisation). `MarkerInterceptor` (`src/vk/marker_interceptor.cpp`) tracks the compute state
    bound while a registered marker pipeline (its `VkPipeline` from `get_driver_resource`) is bound
-   and, on its `vkCmdDispatch`, hands the command buffer to the marker's recorder instead.
+   and, on its `vkCmdDispatch`, hands the command buffer to the marker's recorder instead. Only
+   compute state is tracked and re-bound, so a `vkCmdPushConstants` without the compute stage
+   (every push of Godot's draw lists) returns before the interceptor's lock; at the marker the
+   tracked state is moved out of the map for the recorder and moved back afterwards, not copied.
 3. After the recorder, the marker, its descriptor sets (with their dynamic offsets) and push
    constants are bound again, so whatever Godot records next sees the state it set up (Streamline's
    rule when it does not track command-list state). When the recorder recorded, the marker dispatch
    is dropped; when it declines, the marker dispatch runs on that re-bound state (a recorder may
    have bound its own pipeline before giving up) and the reference upscaler fills the output.
+
+If a marker runs without DLSS evaluating it (no job for it, or the evaluation failed), DLSS did
+not see that frame, and the upscaler has already consumed its reset flag for it. `DlssRecorder`
+therefore owes a reset: the next evaluation resets the history whatever its job says
+(`dlss_frames.carried_resets` counts them), so DLSS never blends history from before the gap.
 
 Recorders: `NativeReferenceRecorder` (the reference shader through the addon's own pipeline with
 push descriptors, `VK_KHR_push_descriptor`; debug test backend, proves the mechanism on any GPU:
@@ -439,7 +503,8 @@ bit-identical to Godot's own recording of the same shader) and `DlssRecorder` (D
 
 1. **Decision at CORE initialisation** (the only moment the host's Vulkan calls can still be
    routed): DLSS enabled in the settings, a Vulkan run (not headless, not Compatibility, not
-   D3D12), the runtime files present (`<addon library folder>/nvidia/`, checked by existence), then
+   D3D12) with the Forward+ renderer (7.1; otherwise "DLSS needs the Forward+ renderer" and nothing
+   of NVIDIA's is loaded), the runtime files present (`<addon library folder>/nvidia/`, checked by existence), then
    a temporary Vulkan instance through the real loader lists the GPUs. Each goes through the
    addon's checks (`dlss::check_device`: NVIDIA, driver 512.15+, `VK_NVX_binary_import` and
    `VK_NVX_image_view_handle`); only then is `sl.interposer.dll` loaded, after its NVIDIA signature
@@ -479,16 +544,20 @@ re-binds Godot's state itself (7.2).
 
 Every "no" is reported: `get_dlss_status()` returns `unavailable: <reason>` (not an NVIDIA GPU,
 driver older than 512.15, the NGX extensions missing, the runtime not installed, DLSS disabled at
-startup, Streamline's own verdict), `off: <reason>` (disabled at run time, Auto below 1920x1080) or
-`active (<mode>, <render> -> <output>)`.
+startup, not the Forward+ renderer, Streamline's own verdict), `off: <reason>` (the list in 7.1, 5.;
+never empty) or `active (<mode>, <render> -> <output>)` while frames are being upscaled. The
+singleton emits `dlss_status_changed` and `render_size_changed` when these change (compared every
+frame as a serial number and two sizes), and `get_render_size()` / `get_target_size()` /
+`get_render_scale()` read the published sizes without a lock or an engine call.
 
 ### 7.4 The NVIDIA runtime
 
 NVIDIA's binaries are never in this repository or the release zip. The developer fetches them after
 accepting NVIDIA's licences:
 
-- in the editor: when the plugin is enabled with DLSS on and the runtime missing (and under
-  Project > Tools), a dialog shows the licence files of the pinned release, `nvngx_dlss.license.txt`
+- in the editor: with DLSS on and the runtime missing, when the plugin gets enabled and once per
+  project on a machine at an editor start (remembered in the editor's per-project metadata; never
+  in headless or export runs), and any time under Project > Tools, a dialog shows the licence files of the pinned release, `nvngx_dlss.license.txt`
   (NVIDIA RTX SDKs licence) and `license.txt` (Streamline, MIT), fetched from the release's commit
   (`NVIDIA-RTX/Streamline` 2122257e, tag v2.14.1) and shown only when their SHA-256 is the one the
   lock records for the same files in NVIDIA's archive, so the text accepted is the text that ships
@@ -497,8 +566,9 @@ accepting NVIDIA's licences:
   the command-line tool does; the free space is checked, the archive removed afterwards), keeps
   Download disabled until every text is verified and the acceptance box is ticked, downloads
   `streamline-sdk-v2.14.1.zip` from NVIDIA's GitHub release, checks size, the release's SHA-256
-  digest and the pinned hashes, and installs the listed files into the git-ignored
-  `addons/latency_upscaling/bin/nvidia/`;
+  digest and the pinned hashes, and installs the listed files into
+  `addons/latency_upscaling/bin/nvidia/`; cancelling or closing the dialog stops the download and
+  removes what was downloaded;
 - or `tools/fetch_nvidia_sdk.py --show-licences` (the same verified texts), then `--download
   --accept-nvidia-licences --accepted-by "NAME"` (`--accepted-on DATE`, `--how TEXT` to record an
   acceptance given earlier or elsewhere).
@@ -516,13 +586,28 @@ record says: in the conversation with the CEO agent on 2026-09-24 the project ow
 the CEO agent; it covers `nvngx_dlss.license.txt`; `license.txt` (MIT) is not recorded as accepted.
 
 `addons/latency_upscaling/nvidia_runtime.json` names the release and the files;
-`nvidia_runtime.lock.json` pins the SHA-256 of the archive and of every file taken from it.
-Windows exports ship the four DLLs DLSS Super Resolution needs (`sl.interposer`, `sl.common`,
-`sl.dlss`, `nvngx_dlss`: verified to be enough on the RTX 5080) and NVIDIA's licence files in
-`nvidia/` beside the executable (`nvidia_runtime_export.gd`, registered by the editor plugin). With
-the plugin disabled that export plugin does not exist, so the extension registers
+`nvidia_runtime.lock.json` pins the SHA-256 of the archive and of every file taken from it. Both
+installers fail closed: without the lock, or with a lock that pins nothing or names another
+repository, release or asset, nothing is installed. Each staged file is hashed as it lies on disk
+(a full disk truncates it) before it is compared with the lock. An installed runtime is replaced
+as one set: the files in place are moved aside (`<name>.old`) and put back when one cannot be moved
+(a running game holds it) or a new file cannot be put in place, so a failed attempt leaves the
+previous runtime intact; leftover `.old` files are removed at the next install or editor start.
+The folder gets a `.gitignore` (`*`) and an empty `.gdignore`, so NVIDIA's files and the acceptance
+record stay out of version control and out of Godot's resource scan and exported packs (the addon
+reads the files by path, which `.gdignore` does not affect).
+
+Windows x86_64 exports ship the manifest's `export_files` in `nvidia/` beside the executable
+(`nvidia_runtime_export.gd`, registered by the editor plugin): the four DLLs DLSS Super Resolution
+needs (`sl.interposer`, `sl.common`, `sl.dlss`, `nvngx_dlss`: verified to be enough for it on the
+RTX 5080), the four Frame Generation DLLs (`sl.dlss_g`, `sl.reflex`, `sl.pcl`, `nvngx_dlssg`), and
+NVIDIA's licence files (`nvngx_dlss.license.txt`, `license.txt`, `3rd-party-licenses.md`). Only
+presets with the `windows` and `x86_64` features get them, and only while
+`latency_upscaling/general/enabled` and `latency_upscaling/dlss/enabled` are on. With the plugin
+disabled that export plugin does not exist, so the extension registers
 `nvidia_runtime_export_check.gd` in every editor session, which warns at export time that the
-export goes without the runtime (tested by `tests/run_export.py`).
+export goes without the runtime, whether the runtime is installed or not (tested by
+`tests/run_export.py`).
 
 ### 7.5 Limits and costs
 
@@ -530,7 +615,7 @@ export goes without the runtime (tested by `tests/run_export.py`).
   change), then the takeover.
 - `use_debanding` is lost in the re-configuration.
 - Only the root viewport is upscaled; sub-viewports and multiview (XR) buffers are left alone.
-- The sky's motion is reconstructed from the camera (7.1, 5.), so it is exact for the sky and for
+- The sky's motion is reconstructed from the camera (7.1, 6.), so it is exact for the sky and for
   anything at the far plane; transparent surfaces drawn over the sky without depth get the sky's
   motion, as with Godot's own FSR2.
 - The velocity fill costs one full-screen compute pass at render size and an RGBA16F texture.
@@ -553,10 +638,63 @@ export goes without the runtime (tested by `tests/run_export.py`).
   evaluation), appear only on the frame a feature is re-created, and cannot be changed by the
   addon.
 
-## 8. Phase 3: Frame Generation (outline)
+## 8. Phase 3: Frame Generation
 
-Streamline's DLSS-G owns the present path: the eight swapchain / surface functions go to its
-proxies, Reflex switches from `VK_NV_low_latency2` to `sl.reflex` + `sl.pcl` (required by DLSS-G),
-and the frame ID of section 4.2 becomes Streamline's frame token. Limits on Vulkan: no HUD-less
-colour (Godot draws the UI into the same target), no VSync with FG, no dynamic MFG (research
-§2.5). Needs RTX 40 (FG) / RTX 50 (MFG) with a real display.
+Design, milestones and the public API are in `docs/PHASE3_FG.md`; this section describes how the
+pieces sit in the layer. Verified on an RTX 5080 with version 0.3.0; the parts marked "(1.0.0)"
+were added afterwards and are covered by unit tests and code review, not yet by an RTX run
+(`docs/ISSUES.md` #4).
+
+1. **Startup permit** (`fg_permitted`, `dlss::fg_startup_block_reason`, both pure and
+   unit-tested). Frame Generation is prepared only when `fg/enabled` is on, `fg/mode` is not Off,
+   the first adapter can run it (`dlss::check_frame_generation`; Quadro names are pre-Ada, whatever
+   their number), and (1.0.0) this run can load it: DLSS enabled, the Forward+ renderer, and every
+   Super Resolution and Frame Generation file in the runtime folder (`dlss::fg_files()`, the
+   manifest's `fg_files`). The last term matters because a permitted Frame Generation routes Reflex
+   through `sl.reflex`: without the runtime the player would have no Reflex at all, so then the
+   normal `VK_NV_low_latency2` path is kept and `get_frame_generation_status()` says what is
+   missing.
+2. **Device.** When permitted, Streamline is initialised with `sl.dlss_g`, `sl.reflex` and `sl.pcl`
+   as well. `ReflexFeature` keeps `VK_NV_low_latency2` out of the device (the interposer adds it for
+   `sl.reflex`) but enables `VK_KHR_present_id`, and the host's queue in the dedicated optical-flow
+   family is dropped (3.3) with `vkGetDeviceQueue` remapped for it (`docs/ISSUES.md` #2).
+3. **Reflex through Streamline.** `SlReflexDevice` implements the same contract as `Ll2Device` on
+   `slReflexSetOptions` / `slReflexSleep` / `slPCLSetMarker`, reusing `FrameSequencer`. One
+   `FrameTokenSource` mints one Streamline frame token per frame (advanced at the Reflex sleep) for
+   the markers, the Super Resolution evaluation and Frame Generation. Reflex mode Off is applied as
+   On (1.0.0): NVIDIA requires Reflex with DLSS-G; the requested mode stays readable
+   (`reflex.requested_mode`, `mode_raised_for_frame_generation`).
+4. **Present markers through a minimal present hook (1.0.0).** In Frame Generation mode the LL2
+   queue hooks stay off, and the present must reach Streamline's interposer exactly as Godot issued
+   it. `reflex::SlPresentHooks` is installed instead: a pass-through that changes nothing (no
+   present ID, no submission tags, swapchain and surface calls straight through) and only puts
+   PRESENT_START before and PRESENT_END after `vkQueuePresentKHR`, through the Streamline Reflex
+   device's sequencer (which sends RENDERSUBMIT_END first if nothing did, and gives no markers to a
+   present without a new frame). The reason: Streamline's DLSS-G programming guide (section 8.0)
+   requires the host to send these two markers with the frame's token, and `sl.reflex` takes the
+   frame being presented from PRESENT_START. Until Streamline has handed over `sl.reflex`, and
+   after it released it, the hook is a pure pass-through.
+5. **Driving.** `LatencyUpscaling::update_frame_generation_request()` evaluates `fg_availability`
+   every frame and pushes the request to the backend only when it changed: available, mode On, the
+   default render thread model (refused under a separate render thread: the frame token is advanced
+   on the main thread and read by the render thread, which is only one frame when both are the same
+   thread), DLSS really upscaling frames (7.1, 5.), VSync off. `Streamline::evaluate` sends
+   `slDLSSGSetOptions` from inside the Super Resolution evaluation and reads `slDLSSGGetState`.
+6. **eOff flush (1.0.0).** Because the options are only sent from inside an evaluation, a lowered
+   request would never reach DLSS-G when no evaluation follows (a menu without a 3D camera, DLSS
+   disabled at run time, Auto below 1080p). The singleton then queues
+   `flush_frame_generation_off()` on the render thread, which sends `eOff` once if the mode last
+   sent was `eOn` (`dlss::fg_off_needed`), and clears the cached runtime state.
+7. **Camera constants (1.0.0).** DLSS Super Resolution ignores `cameraNear` / `cameraFar` /
+   `cameraFOV` / `cameraAspectRatio`; Frame Generation uses them. `RenderSceneData.
+   get_cam_projection()` is Godot's depth-corrected matrix (reverse Z in 0..1, Y flipped), for
+   which `Projection::get_z_near()` / `get_z_far()` / `get_aspect()` / `get_fov()` return nonsense
+   (a negative near, far equal to near, a negative aspect). `upscale::camera_constants` derives the
+   four values from that matrix directly (perspective and orthographic, an unbounded far plane
+   reported as 1e9), and the camera axes are sent as unit vectors.
+8. **Clean UI.** `set_hudless_source()` / `set_ui_layer()` and DLSS-G's UI recomposition are
+   described in `docs/PHASE3_FG.md`. The two images are only resolved while Frame Generation is
+   requested (1.0.0), and a RID that does not resolve is not looked up again until it is set anew.
+
+Limits: no VSync with Frame Generation on Vulkan, the default render thread model only, RTX 40
+(FG) / RTX 50 (MFG) with a real display; see also `docs/ISSUES.md` #3 and #5.

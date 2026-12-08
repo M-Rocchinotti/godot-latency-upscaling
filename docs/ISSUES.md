@@ -44,6 +44,41 @@ mode, or the render graph's wait before each frame (`rendering_device_driver_vul
 GTX 1080) needs the breakdown above, plus a comparison of windowed vs. the game's borderless
 fullscreen path, and ideally a run with V-Sync and VRR off confirmed on that monitor.
 
+**Both machines sit at about four frames.** The GTX 1080 measured about 50 ms at 12.5 ms frames
+with Reflex Off (4.0 frames; 3.2 with Reflex On), the RTX 5080 about 23 ms at 5.9 ms frames (about
+4 frames) in every mode. A latency that scales with the frame time rather than being a fixed
+number of milliseconds points at frames queued between the present call and the GPU, not at a
+fixed wait.
+
+**Hypotheses (none tested yet).**
+
+1. Frames queue between `vkQueuePresentKHR` returning and the GPU starting them (the
+   present_end -> gpu_start interval of the GTX 1080 breakdown), and the Reflex sleep on this path
+   does not shorten that queue.
+2. With DLSS enabled, Streamline's interposer sits in the present chain of the RTX runs (the
+   GTX 1080 runs had none), and it changes the present timing or the way the driver attributes
+   frames.
+3. The driver does not sleep at all in those runs (the sleep is skipped, suspended or timing out),
+   so On equals Off.
+4. The window larger than the screen (the caveat above) distorted the result.
+
+**Measurement plan, possible since 1.0.0.** `get_latency_stats()` now carries what the earlier
+runs lacked, so one run per mode answers most of this:
+
+- `present_end_to_gpu_start_ms` per Reflex mode: hypothesis 1 predicts that it dominates
+  `sim_start_to_gpu_end_ms` and does not move with the mode.
+- `sim_start_to_gpu_end_median_ms` / `_p95_ms` / `_max_ms`: the distribution over the same frames
+  as the mean, so a few outliers cannot hide a shift.
+- `sleeps`, `sleeps_skipped`, `sleep_timeouts` (and `reflex_sleep_ms`, `reflex_sleep_enabled`):
+  hypothesis 3. `sleeps` must advance by about one per frame, the other two must not advance.
+- Repeat with `latency_upscaling/dlss/enabled=false`, so NVIDIA's runtime is not loaded and
+  Streamline's interposer is not in the chain (Reflex then runs on the plain `VK_NV_low_latency2`
+  path, as on the GTX 1080): hypothesis 2.
+- A window no larger than the screen, VSync off, GPU-bound, at least two rounds per mode:
+  hypothesis 4.
+
+Nothing of this has been run; the plan only became possible with the new statistics.
+
 **Not a blocker for the game integration.** Reflex is correct where it helps (the GTX 1080); on the
 RTX 5080 it is active and harmless. The game's settings expose it as NVIDIA asks and leave it On by
 default. This issue is about the addon's latency result, not the integration.
@@ -160,9 +195,87 @@ The messages, and where each resource comes from:
     therefore **not fixable here**. (Were it ever traced to a game-provided `SubViewport` texture, the
     fix would be game-side — create that texture with copy-to usage — still not the addon's.)
 
-**Severity and status.** Low. No crash, no device loss, no wrong output beyond the documented
-present-only HUD ghosting; Frame Generation off is validation-clean. These are the remaining Frame
-Generation polish items on the road to **1.0**: the storage-image format mismatch is the only
-candidate plugin-side fix and is unconfirmed; the rest are internal to NVIDIA's Streamline / DLSS-G.
-A validation run that captures the offending object handles is the next step to confirm the
-attribution before 1.0.
+**Review result (1.0.0, by reading the code; no new RTX run).** The addon reports every tagged
+image's true `VkFormat`: `nativeFormat` is the format of the RenderingDevice texture behind the
+image (`src/dlss/streamline.cpp`, from `evaluate_image` in `src/godot/upscaler.cpp`), not a guess.
+A wrongly reported `nativeFormat` is therefore ruled out as the cause of the storage-image format
+mismatch; the mismatched view is built inside DLSS-G.
+
+**Two experiments, not tried.** Both are cheap to try on an RTX GPU under the validation layer,
+and neither is known to help:
+
+1. Hand DLSS-G the motion vectors as an `RG16F` copy instead of the `RGBA16F` velocity copy, in
+   case its `R16G16B16A16_UNORM` storage view is derived from the four-channel format.
+2. Add `VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT` to the swapchain's
+   `imageUsage` when Frame Generation is permitted, in case the copy target of
+   `vkCmdCopyImage-06663` / `VkImageMemoryBarrier-01213` is a swapchain image.
+
+**Severity and status.** Low, and open in 1.0.0. No crash, no device loss, no wrong output beyond
+the documented present-only HUD ghosting; Frame Generation off is validation-clean (all as of the
+0.3.0 runs). The rest of the messages are attributed to NVIDIA's Streamline / DLSS-G. A validation
+run that captures the offending object handles is the next step to confirm the attribution.
+
+## 4. RTX re-verification of 1.0.0 pending (open)
+
+The development machine has a GTX 1080: Reflex really runs there, DLSS and Frame Generation do not.
+The following changes of 1.0.0 are covered by unit tests of their decision logic and by code
+review, and have **not** been run on an RTX GPU since 0.3.0:
+
+- the present markers for `sl.pcl` in Frame Generation mode (`SlPresentHooks`);
+- the startup permit depending on the runtime files (and on DLSS and the Forward+ renderer);
+- `eOff` sent when upscaling stops (`flush_frame_generation_off`);
+- the corrected camera constants (near, far, field of view, aspect; unit camera axes);
+- the history reset carried over a frame DLSS did not evaluate (`carried_resets`);
+- the `DLSSGStatus` texts;
+- the HUD-less / UI images resolved only while Frame Generation is requested;
+- the cached optimal render size (`slDLSSGetOptimalSettings` asked once per size and mode);
+- the refusal under a separate render thread;
+- the Quadro classification (no Quadro was ever available; unit-tested names only).
+
+Also unverified on RTX, because they change what an active DLSS run reports: "active" only while
+frames are upscaled, the give-back paths, and Reflex mode Off applied as On under Frame Generation.
+
+**What to run on the RTX PC** (the commands of README "Demo and tests"; windowed runs need the
+owner's agreement, `tools/rtx_remote.py`), and what to look for:
+
+| Run | Look for |
+|---|---|
+| `python tools/rtx_remote.py session dlss_tests --window-ok -- --script res://tests/dlss_tests.gd` | all checks pass as with 0.3.0 (26 of 26 then); the status is "active (...)" during the image tests; `dlss_frames.carried_resets` stays 0 in a run without failed evaluations; the optimal render sizes per mode are the ones of 0.3.0 (README "DLSS results") |
+| `python tools/rtx_remote.py session dlss_bench --window-ok -- --script res://tests/dlss_bench.gd -- --size=1920x1080` | GPU times in the range of the 0.3.0 table; no regression from the cached optimal size |
+| Frame Generation windowed probe: `python tools/rtx_remote.py session fg_on --window-ok --env "GODOT_LATENCY_UPSCALING_SETTINGS=fg/enabled=1;fg/mode=1;dlss/quality=1" --env GODOT_LATENCY_UPSCALING_VERBOSE=1 -- --script res://tests/upscaler_run.gd -- --frames=300` | `LU_STATUS`: `frame_generation.permitted`, `available` and `active` true, `status` "active (Nx, ...)"; `reflex.active` true through `sl.reflex`; no `Unable to find 'common' constants` and no "common constants" warning in the Streamline log (the camera constants); no device loss |
+| the same with `reflex/mode=0` added | `reflex.requested_mode` 0, `mode_raised_for_frame_generation` true, Frame Generation still active (not "off: Reflex is not active") |
+| the same with `--render-thread separate` | status "unavailable: Frame Generation needs the default render thread model"; DLSS Super Resolution and Reflex still work |
+| the same with the four Frame Generation DLLs moved out of `bin/nvidia/` | status "unavailable: the NVIDIA Frame Generation runtime files are missing: ..."; `permitted` false; Reflex active on the `VK_NV_low_latency2` path (`VK_NV_low_latency2` among the device extensions the addon added) |
+| a probe that reads `get_latency_stats()` under Frame Generation | `present_ms` non-zero (PRESENT_START / PRESENT_END reach `sl.pcl`), `sleeps` advancing, `sleep_timeouts` 0 |
+| a probe that removes the current `Camera3D` for a second and restores it (a 2D menu) | the Frame Generation status goes to "off: needs a DLSS or DLAA upscaler ..." and `is_frame_generation_active()` to false, then back to "active (...)"; `frame_generation_status_changed` fires for both |
+| validation layer: `python tools/rtx_remote.py deploy --validation-layer`, then the Frame Generation probe above with `--validation` and `-- --verbose` | no message beyond the set of issue 3; in particular none from the present path that 0.3.0 did not show (the present hook changes nothing in the present info) |
+
+The last three rows before the validation run need a probe script that is not in the repository:
+`tests/upscaler_run.gd` prints `get_status()` only, and the `tests/fg_probe.gd` named in
+`docs/RTX_WINDOWED_RUNS.md` (0.3.0 runs) is not tracked. Until these runs are done and logged in
+`docs/RTX_WINDOWED_RUNS.md`, no document may state that a 1.0.0 change was verified on an RTX GPU.
+
+## 5. Known limits (open)
+
+- **Frame Generation permitted, Streamline fails to load: no Reflex in that run.** A permitted
+  Frame Generation keeps `VK_NV_low_latency2` out of the device, because Reflex is to run through
+  `sl.reflex`. The permit checks that the runtime's files exist, but the runtime can still fail
+  afterwards (the interposer's signature, `slInit`, Streamline's own GPU verdict, plugin functions
+  that do not resolve). Then that run has neither Frame Generation nor Reflex; the status and a
+  warning say so ("permitted, but the NVIDIA runtime could not be loaded ...: no Frame Generation
+  and no Reflex in this run").
+- **Separate render thread with Frame Generation permitted.** Frame Generation is refused there,
+  but the permit was decided at startup, so Reflex still runs through `sl.reflex`, with frame
+  tokens advanced on the main thread and read by the render thread.
+- **`slFreeResources` is never called.** The function is resolved but not used: DLSS and DLSS-G
+  resources are retained until shutdown (Frame Generation off is sent with
+  `eRetainResourcesWhenOff`), also after DLSS is switched off at run time.
+- **Stretched viewport: the first Auto decision uses the window size.** Until a frame was
+  upscaled, the output size Auto decides with is the root window's size, not the render buffers'
+  target size; with a stretch mode where the two differ, the first decision can be for the wrong
+  size and is corrected with the first upscaled frame (if Auto means "off" for the window size,
+  no frame is upscaled and it is not corrected).
+- **`SlPresentHooks` marks the first present of a frame only.** With several windows, the first
+  `vkQueuePresentKHR` of a frame gets PRESENT_START / PRESENT_END, whichever window it is for;
+  further presents of that frame get none. Frame Generation with more than one native window is
+  untested.

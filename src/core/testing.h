@@ -7,6 +7,10 @@
 //                     create fails and the dispatch layer must fall back to the host's own info.
 //   swapchain_create  the first latency-mode vkCreateSwapchainKHR is forced to fail, so Reflex
 //                     must fall back to a swapchain without latency mode.
+//   loader_incomplete the Vulkan loader is treated as lacking an export the layer needs, so the
+//                     host must get the real loader (pure pass-through).
+//   upscaler_pipeline the reference upscaler's pipeline cannot be created, so the upscaler must
+//                     report the failure and give the viewport back to Godot.
 #pragma once
 
 #include <string>

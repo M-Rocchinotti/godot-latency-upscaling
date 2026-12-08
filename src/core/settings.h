@@ -39,9 +39,10 @@ struct Settings {
 	// upscaler's history. 0 disables that test.
 	double dlss_cut_angle_degrees = 60.0;
 	double dlss_cut_distance = 10.0;
-	// DLSS Frame Generation / Multi Frame Generation (Phase 3, guarded off). Takes effect only on a
-	// GeForce RTX 40 series GPU or newer; nothing of the runtime is loaded until a later milestone.
-	bool fg_enabled = false; // permit Frame Generation at startup (the runtime is only loaded when on)
+	// DLSS Frame Generation / Multi Frame Generation (Phase 3, off by default). Takes effect only on a
+	// GeForce RTX 40 series GPU or newer, and only when both fg_enabled and a non-Off fg_mode are set at
+	// startup with the NVIDIA runtime's files installed (fg_permitted below).
+	bool fg_enabled = false; // permit Frame Generation at startup (its plugins are only loaded then)
 	FrameGenerationMode fg_mode = FrameGenerationMode::Off;
 	int fg_multiplier = 0; // Multi Frame Generation: 0 = Auto, else 2 / 3 / 4
 };
