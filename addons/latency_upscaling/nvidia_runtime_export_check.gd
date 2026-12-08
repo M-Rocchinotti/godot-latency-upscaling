@@ -1,14 +1,15 @@
 @tool
 extends EditorExportPlugin
-## Warns when a Windows export will not carry the NVIDIA runtime for DLSS because the addon's editor
-## plugin is disabled (nvidia_runtime_export.gd, which ships the runtime, is only registered by the
-## enabled plugin). The GDExtension registers this check in every editor session, plugin or not
-## (src/godot/latency_upscaling.cpp); with the plugin enabled it stays silent.
+## Warns when a Windows x86_64 export will not carry the NVIDIA runtime for DLSS because the addon's
+## editor plugin is disabled (nvidia_runtime_export.gd, which ships the runtime, is only registered
+## by the enabled plugin), whether the runtime is installed or not. The GDExtension registers this
+## check in every editor session, plugin or not (src/godot/latency_upscaling.cpp); with the plugin
+## enabled it stays silent, because nvidia_runtime_export.gd then ships the runtime or says itself
+## that it is not installed.
 
 const Runtime := preload("res://addons/latency_upscaling/nvidia_runtime.gd")
+const RuntimeExport := preload("res://addons/latency_upscaling/nvidia_runtime_export.gd")
 const PLUGIN_CFG := "res://addons/latency_upscaling/plugin.cfg"
-const ENABLED_SETTING := "latency_upscaling/general/enabled"
-const DLSS_ENABLED_SETTING := "latency_upscaling/dlss/enabled"
 
 
 func _get_name() -> String:
@@ -17,12 +18,16 @@ func _get_name() -> String:
 
 ## Why this export goes without the runtime although the project would use it ("" when it does not).
 static func missing_runtime_reason(features: PackedStringArray) -> String:
-	if not features.has("windows") or not ProjectSettings.get_setting(ENABLED_SETTING, true) \
-			or not ProjectSettings.get_setting(DLSS_ENABLED_SETTING, true) or not Runtime.is_installed():
+	if not RuntimeExport.wanted(features):
 		return ""
 	var plugins: PackedStringArray = ProjectSettings.get_setting("editor_plugins/enabled", PackedStringArray())
 	if plugins.has(PLUGIN_CFG):
 		return ""
+	if not Runtime.is_installed():
+		return ("the NVIDIA DLSS runtime is not installed and the Latency & Upscaling editor plugin is disabled, so this "
+				+ "Windows export does not carry the runtime and the game will run without DLSS. Enable the plugin (Project "
+				+ "Settings > Plugins), get the runtime (Project > Tools > \"Latency & Upscaling: Get the NVIDIA DLSS "
+				+ "Runtime\") and export again, or turn latency_upscaling/dlss/enabled off.")
 	return ("the Latency & Upscaling editor plugin is disabled, so this Windows export does not carry the NVIDIA DLSS "
 			+ "runtime and the game will run without DLSS. Enable the plugin (Project Settings > Plugins) and export again.")
 

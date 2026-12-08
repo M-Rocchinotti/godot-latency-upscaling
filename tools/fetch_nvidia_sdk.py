@@ -23,7 +23,13 @@ Options for --download:
     --zip PATH           use a local copy of the release zip instead of downloading it
     --target DIR         extract somewhere else than the manifest's target (tests)
     --write-lock         (maintainers) record the archive's and the files' SHA-256 in the lock file
-                         instead of checking them against it
+                         instead of checking them against it; without it --download refuses to run
+                         when the lock file is missing
+
+Replacing an installed runtime: the files in place are first moved aside (<name>.old) and put back
+if anything fails, so a failed attempt (a running game holding a DLL) leaves the previous set
+intact. The folder gets a .gitignore ("*") and an empty .gdignore: NVIDIA's files and the
+acceptance record stay out of version control and out of exported packs.
 
 The licence texts shown (--show-licences, and the editor dialog) are the licence files of the pinned
 release: fetched from the release's commit on GitHub and checked against the SHA-256 the lock
@@ -40,6 +46,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -52,6 +59,8 @@ ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = ROOT / "addons" / "latency_upscaling" / "nvidia_runtime.json"
 LOCK_PATH = ROOT / "addons" / "latency_upscaling" / "nvidia_runtime.lock.json"
 USER_AGENT = "godot-latency-upscaling"
+OLD_SUFFIX = ".old"  # an installed file moved aside while its replacement goes in
+LOCKED_HINT = "close running games and restart the editor, then try again"
 
 
 def manifest() -> dict:
@@ -144,11 +153,60 @@ def extract(zip_path: Path, target: Path, m: dict, lock: dict | None = None) -> 
                     locked = lock.get("files", {}).get(file_name, {})
                     if locked.get("sha256") != hashes[file_name]["sha256"]:
                         raise ValueError(f"{file_name} does not match {LOCK_PATH.name} (SHA-256 {hashes[file_name]['sha256']})")
-            for file_name in members:
-                (staging / file_name).replace(target / file_name)
+            replace_files(staging, target, list(members))
         finally:
             shutil.rmtree(staging, ignore_errors=True)
+    protect_folder(target)
     return dict(sorted(hashes.items()))
+
+
+def remove_old_files(target: Path) -> list[str]:
+    """Deletes the *.old files an earlier install left in `target` (a DLL that was still loaded
+    then). Returns the names that are still there (still in use)."""
+    left = []
+    for old in sorted(target.glob("*" + OLD_SUFFIX)) if target.is_dir() else []:
+        try:
+            old.unlink()
+        except OSError:
+            left.append(old.name)
+    return left
+
+
+def replace_files(staging: Path, target: Path, names: list[str]) -> None:
+    """Moves the staged files into `target` as one set: every file already there is first moved
+    aside (<name>.old); when one cannot be moved (a running game holds it) or a new file cannot be
+    put in place, the files moved aside are put back and OSError is raised, so the previous install
+    stays intact. The .old files are deleted at the end (one still in use stays until the next
+    install)."""
+    if remove_old_files(target):
+        raise OSError(f"files of an earlier install in {target} are still in use: {LOCKED_HINT}")
+    moved, placed = [], []
+    try:
+        for name in names:
+            if (target / name).exists():
+                try:
+                    os.replace(target / name, target / (name + OLD_SUFFIX))
+                except OSError as error:
+                    raise OSError(f"{name} in {target} is in use ({error}): {LOCKED_HINT}") from error
+                moved.append(name)
+        for name in names:
+            os.replace(staging / name, target / name)
+            placed.append(name)
+    except OSError:
+        for name in placed:
+            (target / name).unlink(missing_ok=True)
+        for name in moved:
+            os.replace(target / (name + OLD_SUFFIX), target / name)
+        raise
+    remove_old_files(target)
+
+
+def protect_folder(target: Path) -> None:
+    """Keeps the folder out of version control (.gitignore "*": NVIDIA's files must not be
+    committed) and out of Godot's resource scan and exported packs (.gdignore: the acceptance
+    record names the user). The addon reads the files by path, which .gdignore does not affect."""
+    (target / ".gitignore").write_text("*\n", encoding="utf-8", newline="\n")
+    (target / ".gdignore").write_text("", encoding="utf-8")
 
 
 def write_lock(m: dict, asset_url: str, asset_sha: str, asset_size: int, files: dict[str, dict]) -> Path:
@@ -199,7 +257,8 @@ def record_acceptance(target: Path, m: dict, sha: str, files: dict[str, dict], a
         "asset": m["asset"],
         "sha256": sha,
         "files": sorted(files),
-        "recorded_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        # The same form as the editor plugin writes (nvidia_runtime.gd): UTC, YYYY-MM-DDTHH:MM:SSZ.
+        "recorded_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "recorded_with": "tools/fetch_nvidia_sdk.py",
     }
     path = target / m["acceptance_record"]
@@ -297,6 +356,10 @@ def run_download(m: dict, argv: list[str]) -> int:
     default_url = f"https://github.com/{m['repository']}/releases/download/{m['tag']}/{m['asset']}"
     try:
         lock = None if writing_lock else load_lock(m)
+        if lock is None and not writing_lock:
+            # Fail closed: without the lock nothing could be verified.
+            raise ValueError(f"{LOCK_PATH} is missing, so the download cannot be verified: nothing was installed "
+                             "(restore the file from the addon; maintainers pin a new release with --write-lock)")
         if local_zip:
             zip_path = Path(local_zip)
             sha = sha256_of(zip_path)

@@ -1,7 +1,9 @@
 # Latency & Upscaling for Godot 4.7 (NVIDIA Reflex, DLSS Super Resolution / DLAA, Frame Generation)
 
 Adds NVIDIA Reflex, DLSS Super Resolution / DLAA and DLSS Frame Generation / Multi Frame Generation
-to Godot 4.7 Vulkan projects on Windows, with no project setup. Version 0.3.0.
+to Godot 4.7 Vulkan projects on Windows, with no project setup.
+
+Version: 0.3.0
 
 ## Install
 
@@ -43,10 +45,23 @@ DLSS library), which is not part of this addon. Enable the plugin: with DLSS on 
 missing it shows the licence files of the pinned NVIDIA release (checked against
 `nvidia_runtime.lock.json`), the download size and folder, and downloads only after you accept the
 NVIDIA RTX SDKs licence (Streamline's own is MIT); it records who accepted, when and how in
-`bin/nvidia/licence_acceptance.json`. From the command line:
-`python tools/fetch_nvidia_sdk.py --download --accept-nvidia-licences --accepted-by "Your Name"`.
-Windows exports carry the runtime in `nvidia/` beside the game while the plugin is enabled (an
-export without it warns). The addon resets DLSS's history on camera cuts by itself; call
+`bin/nvidia/licence_acceptance.json`. The dialog opens when the plugin gets enabled, once per
+editor session when the editor starts while the runtime is still missing (everyone who clones the
+project fetches the runtime once), and any time from Project > Tools > "Latency & Upscaling: Get
+the NVIDIA DLSS Runtime...". It is the way to get the runtime when the addon was installed from
+the release zip. The command-line twin is not in the zip: it needs a clone of the
+godot-latency-upscaling repository, where
+`python tools/fetch_nvidia_sdk.py --download --accept-nvidia-licences --accepted-by "Your Name"`
+installs the runtime into that clone's addon folder.
+
+`bin/nvidia/` gets a `.gitignore` (`*`) and an empty `.gdignore`: NVIDIA's files and the acceptance
+record (it names you) stay out of version control and out of exported packs. Replacing an installed
+runtime needs the DLLs to be free: close running games first (the dialog says so and leaves the
+installed runtime as it was).
+
+Windows x86_64 exports carry the runtime in `nvidia/` beside the game while the plugin is enabled
+and `latency_upscaling/general/enabled` and `latency_upscaling/dlss/enabled` are on (an export
+without the plugin or without the installed runtime warns). The addon resets DLSS's history on camera cuts by itself; call
 `reset_dlss_history()` on cuts it cannot see (a short teleport). NVIDIA's licence has conditions for
 any game given to others (end-user terms, the NVIDIA Marks with NVIDIA's prior approval) and a
 notification before a commercial release: see `THIRD_PARTY_NOTICES.md`.

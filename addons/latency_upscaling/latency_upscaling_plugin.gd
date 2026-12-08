@@ -9,14 +9,20 @@ extends EditorPlugin
 ## - Project > Tools > "Latency & Upscaling: Print Status";
 ## - the NVIDIA runtime for DLSS: when the plugin is enabled and DLSS is on but the runtime is
 ##   missing, a dialog shows NVIDIA's licences and downloads the runtime only after the developer
-##   accepted them (also under Project > Tools > "Latency & Upscaling: Get the NVIDIA DLSS Runtime");
+##   accepted them (also under Project > Tools > "Latency & Upscaling: Get the NVIDIA DLSS Runtime").
+##   It is offered when the plugin gets enabled and once per editor session when the editor starts
+##   (a teammate who cloned a project with the plugin already enabled), never in headless runs;
 ##   Windows exports then carry it in nvidia/ beside the game (nvidia_runtime_export.gd).
 
 const EXTENSION_PATH := "res://addons/latency_upscaling/latency_upscaling.gdextension"
 const SINGLETON := "LatencyUpscaling"
 const MENU_ITEM := "Latency & Upscaling: Print Status"
 const MENU_RUNTIME := "Latency & Upscaling: Get the NVIDIA DLSS Runtime..."
+const ENABLED_SETTING := "latency_upscaling/general/enabled"
 const DLSS_ENABLED_SETTING := "latency_upscaling/dlss/enabled"
+## Engine meta set once the runtime dialog was offered in this editor process: it outlives the
+## plugin being disabled and enabled again, so the offer is made once per session.
+const OFFERED_META := "latency_upscaling_runtime_offered"
 const Runtime := preload("res://addons/latency_upscaling/nvidia_runtime.gd")
 const RuntimeDialog := preload("res://addons/latency_upscaling/nvidia_runtime_dialog.gd")
 const RuntimeExport := preload("res://addons/latency_upscaling/nvidia_runtime_export.gd")
@@ -30,6 +36,11 @@ func _enter_tree() -> void:
 	add_tool_menu_item(MENU_RUNTIME, _show_runtime_dialog)
 	_runtime_export = RuntimeExport.new()
 	add_export_plugin(_runtime_export)
+	# What an earlier install could not delete (a DLL that was still loaded then), and the
+	# .gitignore / .gdignore for a runtime installed before the installer wrote them.
+	var runtime_dir := ProjectSettings.globalize_path(Runtime.target_dir())
+	Runtime.remove_old_files(runtime_dir)
+	Runtime.protect_folder(runtime_dir)
 	_report_status.call_deferred()
 
 
@@ -47,18 +58,40 @@ func _exit_tree() -> void:
 # The developer enabled the plugin (Project Settings > Plugins): the first-enable moment to offer
 # the NVIDIA runtime, when DLSS is on and the runtime is not installed yet.
 func _enable_plugin() -> void:
-	if ProjectSettings.get_setting(DLSS_ENABLED_SETTING, true) and not Runtime.is_installed():
-		_show_runtime_dialog.call_deferred()
+	_offer_runtime_once.call_deferred()
+
+
+# Shows the runtime dialog unasked, at most once per editor session, when the project would use
+# DLSS and the runtime is missing. Never in headless runs (exports, imports and tests from the
+# command line): nobody is there to answer.
+func _offer_runtime_once() -> void:
+	if Engine.has_meta(OFFERED_META) or DisplayServer.get_name() == "headless" or _is_export_run():
+		return
+	if not ProjectSettings.get_setting(ENABLED_SETTING, true) or not ProjectSettings.get_setting(DLSS_ENABLED_SETTING, true) \
+			or Runtime.is_installed():
+		return
+	Engine.set_meta(OFFERED_META, true)
+	_show_runtime_dialog()
+
+
+# The editor was started to export from the command line (--export-release, --export-debug, ...).
+static func _is_export_run() -> bool:
+	for argument in OS.get_cmdline_args():
+		if argument.begins_with("--export"):
+			return true
+	return false
 
 
 func _show_runtime_dialog() -> void:
 	if _runtime_dialog == null:
 		_runtime_dialog = RuntimeDialog.new()
 		EditorInterface.get_base_control().add_child(_runtime_dialog)
-	_runtime_dialog.popup_centered()
+	if not _runtime_dialog.visible:
+		_runtime_dialog.popup_centered()
 
 
 func _report_status() -> void:
+	_offer_runtime_once()
 	if not Engine.has_singleton(SINGLETON):
 		if GDExtensionManager.is_extension_loaded(EXTENSION_PATH):
 			# Loaded into this running editor: it stays dormant until the editor restarts.

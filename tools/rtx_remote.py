@@ -4,8 +4,8 @@
 The RTX machine is someone's personal PC, reached over SSH with a key. The rules this script
 enforces, so no caller can break them by accident:
 
-- Everything stays under one folder (default C:\\Users\\lol\\claude-rtx-test\\). Nothing is
-  installed, no setting (system, driver, security) is touched; only portable files are copied.
+- Everything stays under one folder (the configured "root"). Nothing is installed, no setting
+  (system, driver, security) is touched; only portable files are copied.
 - No window opens on the user's screen unless the caller passes --window-ok (or sets
   LU_RTX_WINDOW_OK=1), which it may only do after the user has been told and agreed ("WINDOW OK").
   Without it every Godot run must be --headless, and the probe creates no surface.
@@ -19,9 +19,11 @@ enforces, so no caller can break them by accident:
 - Every process this script starts runs from inside the folder; `cleanup` stops exactly those
   (matched by executable path) and removes the scheduled tasks it created (name prefix below).
 
-Configuration: tools/.rtx_remote.json (git-ignored), e.g.
-    {"host": "100.78.168.91", "user": "lol", "key": "~/.ssh/crater_rtx_test",
-     "root": "C:\\\\Users\\\\lol\\\\claude-rtx-test"}
+Configuration: tools/.rtx_remote.json (git-ignored), every value required, e.g.
+    {"host": "rtx-pc.example", "user": "tester", "key": "~/.ssh/id_rtx_test",
+     "root": "C:\\\\Users\\\\tester\\\\rtx-test"}
+or the environment variables LU_RTX_HOST, LU_RTX_USER, LU_RTX_KEY and LU_RTX_ROOT. "root" is the
+one folder on the remote PC this script works in; there is no default, so it is never guessed.
 
 Commands:
     status                       read-only: GPU, driver, load, logged-on sessions, free space, our
@@ -102,16 +104,18 @@ GODOT_EXES = ["Godot_v4.7.2-stable_win64.exe", "Godot_v4.7.2-stable_win64_consol
 
 
 def load_config() -> dict:
-    cfg = {"root": r"C:\Users\lol\claude-rtx-test"}
+    cfg = {}
     if CONFIG.exists():
         cfg.update(json.loads(CONFIG.read_text(encoding="utf-8")))
-    for key in ("host", "user", "key"):
+    required = ("host", "user", "key", "root")
+    for key in required:
         env = os.environ.get(f"LU_RTX_{key.upper()}")
         if env:
             cfg[key] = env
-    missing = [k for k in ("host", "user", "key") if not cfg.get(k)]
+    missing = [k for k in required if not str(cfg.get(k) or "").strip()]
     if missing:
-        sys.exit(f"rtx_remote: missing {', '.join(missing)} in {CONFIG.name} (or LU_RTX_HOST/USER/KEY)")
+        sys.exit(f"rtx_remote: missing {', '.join(missing)} in tools/{CONFIG.name} (or LU_RTX_HOST/USER/KEY/ROOT); "
+                 "see the example at the top of tools/rtx_remote.py")
     cfg["key"] = str(Path(os.path.expanduser(cfg["key"])))
     return cfg
 
