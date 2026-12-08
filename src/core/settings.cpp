@@ -197,7 +197,9 @@ ResolvedSettings resolve_settings(const std::vector<SettingsLayer> &layers) {
 					out.settings.fg_mode = static_cast<FrameGenerationMode>(static_cast<int>(value));
 				}
 			} else if (key == keys::FG_MULTIPLIER) {
-				if (value != std::floor(value) || !is_valid_mfg_multiplier(static_cast<int>(value))) {
+				// Range-checked before the cast: converting inf, nan or a huge double to int is undefined.
+				if (!(value >= 0.0 && value <= 4.0) || value != std::floor(value) ||
+						!is_valid_mfg_multiplier(static_cast<int>(value))) {
 					out.warnings.push_back(describe(layer, key, value, "0 (Auto), 2, 3 or 4"));
 					accepted = false;
 				} else {

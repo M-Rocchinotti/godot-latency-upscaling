@@ -101,3 +101,21 @@ TEST(select_chain_target_defaults_to_real_when_all_null) {
 	CHECK_EQ(select_chain_target(slots, &real, &mismatch), static_cast<void *>(&real));
 	CHECK(!mismatch);
 }
+
+TEST(install_failure_reason_names_the_patch_error_when_there_was_one) {
+	// No import at all: the build is unsupported.
+	const std::string no_import = install_failure_reason("");
+	CHECK(no_import.find("does not import LoadLibraryA/W") != std::string::npos);
+	CHECK(no_import.find("unsupported build") != std::string::npos);
+	// The import exists but could not be patched: that is the reason, not "unsupported build".
+	const std::string failed = install_failure_reason("LoadLibraryA: VirtualProtect failed (error 5)");
+	CHECK(failed == "could not patch the host's import table: LoadLibraryA: VirtualProtect failed (error 5)");
+	CHECK(failed.find("unsupported build") == std::string::npos);
+	// What patch_imports really reports for a broken module ends up in the reason the same way.
+	char not_a_module[4096] = {};
+	std::string error;
+	int replacement = 0;
+	CHECK(patch_imports(reinterpret_cast<HMODULE>(not_a_module), "LoadLibraryA", nullptr, &replacement, &error).empty());
+	CHECK(!error.empty());
+	CHECK(install_failure_reason(error).find(error) != std::string::npos);
+}

@@ -75,13 +75,18 @@ struct Layer {
 	HMODULE loader_override = nullptr;
 	std::map<DispatchKey, InstanceInfo> instances;
 	bool main_device_created = false; // the first (presenting) device; later ones are local devices
+	VkDevice main_device = VK_NULL_HANDLE; // reset by hook_DestroyDevice, so a later device is the main one again
 	LayerSnapshot snap;
 };
 
-Layer &layer() {
-	// Never destroyed: the host may call through the proxy during its own teardown.
-	static Layer *instance = new Layer();
-	return *instance;
+// Never destroyed: the host may call through the proxy during its own teardown. Created during this
+// module's static initialisation, i.e. before the host can reach any hook and before the
+// registration calls made at CORE initialisation; nothing in the addon uses the layer from another
+// static initialiser, so every hooked call reads a plain pointer (no function-local init guard).
+Layer *const g_layer = new Layer();
+
+inline Layer &layer() {
+	return *g_layer;
 }
 
 template <typename Fn>
@@ -288,7 +293,16 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_CreateDevice(VkPhysicalDevice physical_devic
 	}
 	if (!known_instance) {
 		LU_WARN_ONCE("vkCreateDevice for an instance the layer did not see being created; passing it through");
-		return L.next.CreateDevice(physical_device, info, allocator, device);
+		const VkResult r = L.next.CreateDevice(physical_device, info, allocator, device);
+		if (r == VK_SUCCESS) {
+			// Say so in the status, unless it already describes a presenting device.
+			std::lock_guard<std::mutex> lock(L.mutex);
+			if (!L.main_device_created) {
+				L.snap.device_note = "a Vulkan device was created for an instance the layer did not see being created; "
+									 "it was passed through untouched";
+			}
+		}
+		return r;
 	}
 
 	// Only the presenting device gets the Reflex extensions and a sleep semaphore. Godot creates
@@ -382,6 +396,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_CreateDevice(VkPhysicalDevice physical_devic
 	{
 		std::lock_guard<std::mutex> lock(L.mutex);
 		L.main_device_created = true;
+		L.main_device = *device;
 		LayerSnapshot &s = L.snap;
 		s.devices_created++;
 		s.device_handle = reinterpret_cast<uint64_t>(*device);
@@ -423,6 +438,17 @@ VKAPI_ATTR void VKAPI_CALL hook_DestroyDevice(VkDevice device, const VkAllocatio
 	if (device != VK_NULL_HANDLE) {
 		for (VulkanFeature *feature : L.features) {
 			feature->on_device_destroyed(device);
+		}
+		// The presenting device is gone: the next vkCreateDevice is the presenting one again (patched,
+		// reported), the optical-flow remap of the old device ends, and the status stops describing it.
+		std::lock_guard<std::mutex> lock(L.mutex);
+		if (L.main_device_created && device == L.main_device) {
+			L.main_device_created = false;
+			L.main_device = VK_NULL_HANDLE;
+			L.optical_flow_family.store(-1, std::memory_order_release);
+			L.snap.device_handle = 0;
+			L.snap.device_extensions.clear();
+			L.snap.added_device_extensions.clear();
 		}
 	}
 	L.next.DestroyDevice(device, allocator);

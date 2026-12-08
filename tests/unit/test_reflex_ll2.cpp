@@ -75,19 +75,51 @@ private:
 Gate g_sleep_gate; // vkLatencySleepNV
 Gate g_sleep_mode_gate; // vkSetLatencySleepModeNV (called with the swapchain lock held exclusive)
 std::atomic<int> g_sleep_block_ms{ 0 };
+std::atomic<int> g_sleep_calls{ 0 }; // vkLatencySleepNV calls that reached the fake driver
+std::atomic<int> g_wait_result{ VK_SUCCESS }; // what vkWaitSemaphores answers (VK_TIMEOUT: a stalled driver)
+// vkGetLatencyTimingsNV: how many frame reports the fake driver holds, and what it was asked.
+uint32_t g_timing_reports = 0;
+int g_timing_calls = 0;
+uint32_t g_timing_capacity_seen = 0;
+bool g_timing_null_query_seen = false;
+// The injected clock of the suspended-sleep retry.
+Clock::time_point g_fake_now{};
+Clock::time_point fake_now() { return g_fake_now; }
 
 VKAPI_ATTR VkResult VKAPI_CALL fake_set_sleep_mode(VkDevice, VkSwapchainKHR, const VkLatencySleepModeInfoNV *) {
 	g_sleep_mode_gate.pass();
 	return VK_SUCCESS;
 }
 VKAPI_ATTR VkResult VKAPI_CALL fake_latency_sleep(VkDevice, VkSwapchainKHR, const VkLatencySleepInfoNV *) {
+	g_sleep_calls++;
 	g_sleep_gate.pass();
 	std::this_thread::sleep_for(std::chrono::milliseconds(g_sleep_block_ms.load()));
 	return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL fake_set_marker(VkDevice, VkSwapchainKHR, const VkSetLatencyMarkerInfoNV *) {}
 VKAPI_ATTR void VKAPI_CALL fake_get_timings(VkDevice, VkSwapchainKHR, VkGetLatencyMarkerInfoNV *info) {
-	info->timingCount = 0;
+	// As the extension specifies: without an array the available count; with one, as many reports as
+	// fit, and the number written.
+	++g_timing_calls;
+	if (info->pTimings == nullptr) {
+		g_timing_null_query_seen = true;
+		info->timingCount = g_timing_reports;
+		return;
+	}
+	g_timing_capacity_seen = info->timingCount;
+	const uint32_t written = info->timingCount < g_timing_reports ? info->timingCount : g_timing_reports;
+	for (uint32_t i = 0; i < written; ++i) {
+		VkLatencyTimingsFrameReportNV &r = info->pTimings[i];
+		if (r.sType != VK_STRUCTURE_TYPE_LATENCY_TIMINGS_FRAME_REPORT_NV) {
+			continue; // an uninitialised element: leave it empty so the test sees it
+		}
+		r.presentID = 100 + i;
+		r.simStartTimeUs = 1000 * (i + 1);
+		r.presentEndTimeUs = 1000 * (i + 1) + 300;
+		r.gpuRenderStartTimeUs = 1000 * (i + 1) + 400;
+		r.gpuRenderEndTimeUs = 1000 * (i + 1) + 500;
+	}
+	info->timingCount = written;
 }
 VKAPI_ATTR VkResult VKAPI_CALL fake_create_semaphore(VkDevice, const VkSemaphoreCreateInfo *, const VkAllocationCallbacks *,
 		VkSemaphore *semaphore) {
@@ -96,7 +128,7 @@ VKAPI_ATTR VkResult VKAPI_CALL fake_create_semaphore(VkDevice, const VkSemaphore
 }
 VKAPI_ATTR void VKAPI_CALL fake_destroy_semaphore(VkDevice, VkSemaphore, const VkAllocationCallbacks *) {}
 VKAPI_ATTR VkResult VKAPI_CALL fake_wait_semaphores(VkDevice, const VkSemaphoreWaitInfo *, uint64_t) {
-	return VK_SUCCESS;
+	return static_cast<VkResult>(g_wait_result.load());
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL fake_get_device_proc_addr(VkDevice, const char *name) {
@@ -344,4 +376,170 @@ TEST(reflex_feature_in_frame_generation_mode_enables_present_id_not_low_latency2
 	CHECK(request2.empty());
 
 	feature.configure(false, "the Vulkan hook was not installed", settings, {}, false); // leave it benign
+}
+
+namespace {
+
+// A window whose driver stopped signalling: SLEEP_TIMEOUTS_BEFORE_SUSPENDING sleeps time out and the
+// sleep is suspended. Uses the fake clock; restores the fake driver when it goes out of scope.
+struct StalledWindow {
+	Window window;
+	StalledWindow() {
+		g_fake_now = Clock::time_point{} + std::chrono::hours(1);
+		window.device.set_clock(&fake_now);
+		g_wait_result = VK_TIMEOUT;
+		for (int i = 0; i < SLEEP_TIMEOUTS_BEFORE_SUSPENDING; ++i) {
+			if (i > 0) {
+				window.present(); // one sleep per presented frame (the Window presented once already)
+			}
+			CHECK(!window.device.sleep());
+		}
+		g_sleep_calls = 0;
+	}
+	~StalledWindow() { g_wait_result = VK_SUCCESS; }
+	// A frame: present, then the frame callback's sleep. Returns what sleep() returned.
+	bool frame() {
+		window.present();
+		return window.device.sleep();
+	}
+};
+
+} // namespace
+
+TEST(ll2_suspended_sleep_is_retried_after_the_interval_and_resumes) {
+	StalledWindow stalled;
+	Ll2Device &device = stalled.window.device;
+	DeviceState state = device.state();
+	CHECK(!state.sleep_enabled);
+	CHECK(state.sleep_disabled_reason.find("did not signal") != std::string::npos);
+	CHECK_EQ(state.counters.sleep_timeouts, uint64_t(SLEEP_TIMEOUTS_BEFORE_SUSPENDING));
+
+	// Suspended: frames do not reach the driver's sleep, however many, until the interval is over.
+	g_wait_result = VK_SUCCESS; // the driver recovered, but nothing may ask it yet
+	for (int i = 0; i < 5; ++i) {
+		CHECK(!stalled.frame());
+	}
+	g_fake_now += SLEEP_RETRY_INTERVAL - std::chrono::milliseconds(1);
+	CHECK(!stalled.frame());
+	CHECK_EQ(g_sleep_calls.load(), 0);
+	CHECK(!device.state().sleep_enabled);
+
+	// The interval is over: one real sleep, it is signalled, the sleep is back for good.
+	g_fake_now += std::chrono::milliseconds(1);
+	CHECK(stalled.frame());
+	CHECK_EQ(g_sleep_calls.load(), 1);
+	state = device.state();
+	CHECK(state.sleep_enabled);
+	CHECK(state.sleep_disabled_reason.empty());
+	CHECK(stalled.frame()); // every frame again, without waiting for another interval
+	CHECK_EQ(g_sleep_calls.load(), 2);
+
+	// And it takes the full number of timeouts in a row to suspend it again.
+	g_wait_result = VK_TIMEOUT;
+	for (int i = 0; i < SLEEP_TIMEOUTS_BEFORE_SUSPENDING - 1; ++i) {
+		CHECK(!stalled.frame());
+		CHECK(device.state().sleep_enabled);
+	}
+	CHECK(!stalled.frame());
+	CHECK(!device.state().sleep_enabled);
+}
+
+TEST(ll2_suspended_sleep_stays_suspended_when_the_retry_times_out) {
+	StalledWindow stalled; // the driver keeps timing out
+	Ll2Device &device = stalled.window.device;
+	g_fake_now += SLEEP_RETRY_INTERVAL;
+	CHECK(!stalled.frame()); // the retry: one real sleep, timed out
+	CHECK_EQ(g_sleep_calls.load(), 1);
+	CHECK(!device.state().sleep_enabled);
+	CHECK(device.state().sleep_disabled_reason.find("did not signal") != std::string::npos);
+	// Still one attempt per interval only, not one per frame.
+	for (int i = 0; i < 5; ++i) {
+		CHECK(!stalled.frame());
+	}
+	g_fake_now += SLEEP_RETRY_INTERVAL - std::chrono::milliseconds(1);
+	CHECK(!stalled.frame());
+	CHECK_EQ(g_sleep_calls.load(), 1);
+	g_fake_now += std::chrono::milliseconds(1);
+	CHECK(!stalled.frame());
+	CHECK_EQ(g_sleep_calls.load(), 2);
+	CHECK(!device.state().sleep_enabled);
+	CHECK_EQ(device.state().counters.sleep_timeouts, uint64_t(SLEEP_TIMEOUTS_BEFORE_SUSPENDING + 2));
+
+	// A retry without a presented frame is not spent: it waits for the next present.
+	g_fake_now += SLEEP_RETRY_INTERVAL;
+	CHECK(!device.sleep());
+	CHECK_EQ(g_sleep_calls.load(), 2);
+	g_wait_result = VK_SUCCESS;
+	CHECK(stalled.frame());
+	CHECK(device.state().sleep_enabled);
+}
+
+TEST(ll2_suspended_sleep_still_resumes_with_a_new_swapchain) {
+	StalledWindow stalled;
+	g_wait_result = VK_SUCCESS;
+	const VkSwapchainCreateInfoKHR again = swapchain_info(0xA);
+	stalled.window.device.create_swapchain(fake_device(), &again, nullptr, &stalled.window.swapchain, &fake_create_swapchain);
+	CHECK(stalled.window.device.state().sleep_enabled);
+	CHECK(stalled.frame()); // no interval needed
+}
+
+TEST(ll2_latency_reports_come_from_one_driver_call) {
+	Window window;
+	g_timing_calls = 0;
+	g_timing_capacity_seen = 0;
+	g_timing_null_query_seen = false;
+	g_timing_reports = 5;
+	std::vector<FrameReport> reports = window.device.latency_reports();
+	CHECK_EQ(g_timing_calls, 1); // no separate count query
+	CHECK(!g_timing_null_query_seen);
+	CHECK_EQ(g_timing_capacity_seen, 64u); // room for everything the driver keeps
+	CHECK_EQ(reports.size(), size_t(5));
+	if (reports.size() == 5) {
+		CHECK_EQ(reports[0].present_id, uint64_t(100));
+		CHECK_EQ(reports[4].present_id, uint64_t(104));
+		CHECK_EQ(reports[4].sim_start_us, uint64_t(5000));
+		CHECK_EQ(reports[4].present_end_us, uint64_t(5300));
+		CHECK_EQ(reports[4].gpu_render_start_us, uint64_t(5400));
+		CHECK_EQ(reports[4].gpu_render_end_us, uint64_t(5500));
+	}
+	// A driver with more than the array holds: exactly the 64 that fit, every element initialised.
+	g_timing_reports = 200;
+	reports = window.device.latency_reports();
+	CHECK_EQ(reports.size(), size_t(64));
+	CHECK(!reports.empty() && reports.back().present_id == uint64_t(163));
+	// Nothing yet, and no swapchain: empty, and the driver is not asked without a swapchain.
+	g_timing_reports = 0;
+	CHECK(window.device.latency_reports().empty());
+	g_timing_calls = 0;
+	window.device.forget_swapchain(window.swapchain);
+	CHECK(window.device.latency_reports().empty());
+	CHECK_EQ(g_timing_calls, 0);
+}
+
+TEST(ll2_hot_path_counters_reach_the_state_snapshot) {
+	// Markers, stamped presents, tagged submissions and skipped sleeps are counted without the
+	// counters mutex; state() still returns them in the plain Counters copy.
+	Window window; // one present so far, no frame open: not stamped
+	FrameSequencer &seq = window.device.sequencer();
+	for (int frame = 0; frame < 3; ++frame) {
+		seq.begin_simulation();
+		seq.render_begin(seq.end_simulation());
+		VkSubmitInfo submits[2] = {};
+		submits[0].sType = submits[1].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		window.device.submit(fake_queue(), 2, submits, VK_NULL_HANDLE,
+				[](VkQueue, uint32_t, const VkSubmitInfo *, VkFence) -> VkResult { return VK_SUCCESS; });
+		window.present();
+	}
+	CHECK(window.device.sleep());
+	CHECK(!window.device.sleep()); // no present since: skipped
+	const Counters c = window.device.state().counters;
+	CHECK_EQ(c.markers[static_cast<size_t>(Marker::SimulationStart)], uint64_t(3));
+	CHECK_EQ(c.markers[static_cast<size_t>(Marker::RenderSubmitEnd)], uint64_t(3));
+	CHECK_EQ(c.markers[static_cast<size_t>(Marker::PresentStart)], uint64_t(3));
+	CHECK_EQ(c.markers[static_cast<size_t>(Marker::PresentEnd)], uint64_t(3));
+	CHECK_EQ(c.presents_stamped, uint64_t(3));
+	CHECK_EQ(c.submits_tagged, uint64_t(6));
+	CHECK_EQ(c.sleeps, uint64_t(1));
+	CHECK_EQ(c.sleeps_skipped, uint64_t(1));
+	CHECK_EQ(c.swapchains_with_latency_mode, uint64_t(1));
 }

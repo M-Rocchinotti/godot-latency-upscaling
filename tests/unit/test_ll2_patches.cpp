@@ -118,3 +118,50 @@ TEST(submit_patch_handles_an_empty_submit) {
 	SubmitTagPatch patch(nullptr, 0, 9);
 	CHECK_EQ(patch.tagged(), 0u);
 }
+
+TEST(present_patch_handles_more_swapchains_than_its_inline_storage) {
+	// Up to PATCH_INLINE_CAPACITY swapchains use storage inside the patch; one more must still give a
+	// full, correct ID array.
+	for (const uint32_t count : { static_cast<uint32_t>(PATCH_INLINE_CAPACITY), static_cast<uint32_t>(PATCH_INLINE_CAPACITY) + 1, 40u }) {
+		std::vector<VkSwapchainKHR> swapchains(count);
+		std::vector<uint32_t> images(count);
+		VkPresentInfoKHR host{};
+		host.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+		host.swapchainCount = count;
+		host.pSwapchains = swapchains.data();
+		host.pImageIndices = images.data();
+		PresentIdPatch patch(host, count - 1, 77);
+		CHECK(patch.stamped());
+		const auto *ids = reinterpret_cast<const VkPresentIdKHR *>(find_in_chain(patch.get()->pNext, VK_STRUCTURE_TYPE_PRESENT_ID_KHR));
+		CHECK(ids != nullptr && ids->swapchainCount == count);
+		if (ids != nullptr) {
+			for (uint32_t i = 0; i + 1 < count; ++i) {
+				CHECK_EQ(ids->pPresentIds[i], 0ull);
+			}
+			CHECK_EQ(ids->pPresentIds[count - 1], 77ull);
+		}
+	}
+}
+
+TEST(submit_patch_handles_more_submissions_than_its_inline_storage) {
+	for (const uint32_t count : { static_cast<uint32_t>(PATCH_INLINE_CAPACITY), static_cast<uint32_t>(PATCH_INLINE_CAPACITY) + 1, 40u }) {
+		VkLatencySubmissionPresentIdNV host_tag{};
+		host_tag.sType = VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV;
+		host_tag.presentID = 5;
+		std::vector<VkSubmitInfo> submits(count);
+		for (uint32_t i = 0; i < count; ++i) {
+			submits[i].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+			submits[i].commandBufferCount = i; // something to recognise the copy by
+		}
+		submits[1].pNext = &host_tag;
+		SubmitTagPatch patch(submits.data(), count, 9);
+		CHECK_EQ(patch.tagged(), count - 1);
+		for (uint32_t i = 0; i < count; ++i) {
+			CHECK_EQ(patch.get()[i].commandBufferCount, i);
+			const auto *tag = reinterpret_cast<const VkLatencySubmissionPresentIdNV *>(
+					find_in_chain(patch.get()[i].pNext, VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV));
+			CHECK(tag != nullptr && tag->presentID == (i == 1 ? 5u : 9u));
+			CHECK(submits[i].pNext == (i == 1 ? &host_tag : nullptr)); // host structures untouched
+		}
+	}
+}

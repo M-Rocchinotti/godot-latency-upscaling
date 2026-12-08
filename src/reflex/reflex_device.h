@@ -47,7 +47,14 @@ struct Counters {
 // fields (swapchain, latency mode) are left at their defaults by the Streamline backend.
 struct DeviceState {
 	bool has_swapchain = false;
+	// This device is driving Reflex (markers and sleeps reach the driver), whatever the mode: the LL2
+	// window swapchain has latency mode enabled / the Streamline backend has its functions. Mode Off
+	// does not clear it (the sleep and the markers continue in every mode).
 	bool latency_mode_enabled = false;
+	ReflexMode requested_mode = ReflexMode::On; // the mode the user asked for (set_sleep_mode)
+	// Streamline backend only: Off was requested, but Frame Generation needs Reflex, so low latency
+	// (On) is what is applied.
+	bool mode_raised_for_frame_generation = false;
 	bool sleep_enabled = true;
 	std::string sleep_disabled_reason;
 	std::string swapchain_note;

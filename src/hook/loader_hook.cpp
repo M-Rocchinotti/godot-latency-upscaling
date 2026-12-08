@@ -79,12 +79,16 @@ HMODULE WINAPI hook_LoadLibraryExW(LPCWSTR name, HANDLE file, DWORD flags) {
 }
 
 template <typename Fn>
-bool patch_one(HMODULE exe, HMODULE kernel32, const char *function, Fn hook, std::atomic<Fn> &next, InstallResult &result) {
+bool patch_one(HMODULE exe, HMODULE kernel32, const char *function, Fn hook, std::atomic<Fn> &next, InstallResult &result,
+		std::string &first_error) {
 	void *real = reinterpret_cast<void *>(GetProcAddress(kernel32, function));
 	std::string error;
 	const std::vector<IatSlot> slots = patch_imports(exe, function, real, reinterpret_cast<void *>(hook), &error);
 	if (!error.empty()) {
 		log::warning("patching %s failed: %s", function, error.c_str());
+		if (first_error.empty()) {
+			first_error = std::string(function) + ": " + error;
+		}
 		return false;
 	}
 	if (slots.empty()) {
@@ -144,13 +148,14 @@ InstallResult install() {
 	g_next.load_ex_a.store(reinterpret_cast<LoadLibraryExAFn>(GetProcAddress(kernel32, "LoadLibraryExA")));
 	g_next.load_ex_w.store(reinterpret_cast<LoadLibraryExWFn>(GetProcAddress(kernel32, "LoadLibraryExW")));
 
-	const bool a = patch_one<LoadLibraryAFn>(exe, kernel32, "LoadLibraryA", &hook_LoadLibraryA, g_next.load_a, result);
-	const bool w = patch_one<LoadLibraryWFn>(exe, kernel32, "LoadLibraryW", &hook_LoadLibraryW, g_next.load_w, result);
-	const bool ex_a = patch_one<LoadLibraryExAFn>(exe, kernel32, "LoadLibraryExA", &hook_LoadLibraryExA, g_next.load_ex_a, result);
-	const bool ex_w = patch_one<LoadLibraryExWFn>(exe, kernel32, "LoadLibraryExW", &hook_LoadLibraryExW, g_next.load_ex_w, result);
+	std::string patch_error; // the first import-table problem (PE format, memory protection), if any
+	const bool a = patch_one<LoadLibraryAFn>(exe, kernel32, "LoadLibraryA", &hook_LoadLibraryA, g_next.load_a, result, patch_error);
+	const bool w = patch_one<LoadLibraryWFn>(exe, kernel32, "LoadLibraryW", &hook_LoadLibraryW, g_next.load_w, result, patch_error);
+	const bool ex_a = patch_one<LoadLibraryExAFn>(exe, kernel32, "LoadLibraryExA", &hook_LoadLibraryExA, g_next.load_ex_a, result, patch_error);
+	const bool ex_w = patch_one<LoadLibraryExWFn>(exe, kernel32, "LoadLibraryExW", &hook_LoadLibraryExW, g_next.load_ex_w, result, patch_error);
 	result.installed = a || w || ex_a || ex_w;
 	if (!result.installed) {
-		result.reason = "the host executable does not import LoadLibraryA/W or LoadLibraryExA/W from a DLL (unsupported build)";
+		result.reason = install_failure_reason(patch_error);
 	}
 	cached = result;
 	return cached;

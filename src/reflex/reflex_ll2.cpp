@@ -141,42 +141,61 @@ void Ll2Device::emit_marker(uint64_t frame_id, Marker marker) {
 	info.presentID = frame_id;
 	info.marker = static_cast<VkLatencyMarkerNV>(marker);
 	set_marker_(device_, swapchain_, &info); // LL2 markers may run concurrently with sleep/present
-	std::lock_guard<std::mutex> counters(counters_mutex_);
-	counters_.markers[static_cast<size_t>(marker)]++;
+	const size_t index = static_cast<size_t>(marker);
+	if (index < hot_.markers.size()) {
+		hot_.markers[index].fetch_add(1, std::memory_order_relaxed);
+	}
 }
 
 void Ll2Device::stop_sleeping(SleepState state, const std::string &reason) {
-	SleepState expected = SleepState::Enabled;
-	if (!sleep_state_.compare_exchange_strong(expected, state)) {
-		return;
+	if (state == SleepState::Disabled) {
+		// Final, from any state (an error during a suspended sleep's retry also ends up here).
+		if (sleep_state_.exchange(SleepState::Disabled) == SleepState::Disabled) {
+			return;
+		}
+	} else {
+		SleepState expected = SleepState::Enabled;
+		if (!sleep_state_.compare_exchange_strong(expected, state)) {
+			return;
+		}
 	}
 	{
 		std::lock_guard<std::mutex> counters(counters_mutex_);
 		sleep_disabled_reason_ = reason;
 	}
 	log::warning("Reflex sleep %s: %s. Latency markers are still sent.",
-			state == SleepState::Suspended ? "suspended until the window swapchain is re-created" : "disabled", reason.c_str());
+			state == SleepState::Suspended
+					? "suspended (retried every few seconds, and when the window swapchain is re-created)"
+					: "disabled",
+			reason.c_str());
 }
 
 void Ll2Device::record_present_lock_wait(std::chrono::steady_clock::duration waited) {
 	const auto us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(waited).count());
-	std::lock_guard<std::mutex> counters(counters_mutex_);
-	counters_.present_lock_wait_max_us = std::max(counters_.present_lock_wait_max_us, us);
+	uint64_t max_us = hot_.present_lock_wait_max_us.load(std::memory_order_relaxed);
+	while (us > max_us && !hot_.present_lock_wait_max_us.compare_exchange_weak(max_us, us, std::memory_order_relaxed)) {
+	}
 	if (us > 1000) {
-		counters_.present_lock_waits_over_1ms++;
+		hot_.present_lock_waits_over_1ms.fetch_add(1, std::memory_order_relaxed);
 	}
 }
 
 bool Ll2Device::sleep() {
-	if (sleep_state_.load() != SleepState::Enabled) {
+	const SleepState state_before = sleep_state_.load();
+	if (state_before == SleepState::Disabled) {
+		return false;
+	}
+	// Suspended after repeated timeouts: no sleep, except one real attempt every SLEEP_RETRY_INTERVAL
+	// that resumes the sleep when the driver signals again.
+	const bool retry = state_before == SleepState::Suspended;
+	if (retry && now_() < retry_at_) {
 		return false;
 	}
 	// One sleep per presented frame ("between presents"): without a present since the last
 	// sleep (minimised window, a frame that did not draw, a swapchain being re-created) there is
 	// nothing to pace, and a driver may hold the signal back until the next present.
 	if (!presented_since_sleep_.exchange(false)) {
-		std::lock_guard<std::mutex> counters(counters_mutex_);
-		counters_.sleeps_skipped++;
+		hot_.sleeps_skipped.fetch_add(1, std::memory_order_relaxed);
 		return false;
 	}
 	uint64_t value = 0;
@@ -233,7 +252,10 @@ bool Ll2Device::sleep() {
 		}
 	}
 	if (result == VK_TIMEOUT) {
-		if (++consecutive_timeouts_ >= SLEEP_TIMEOUTS_BEFORE_SUSPENDING) {
+		if (sleep_state_.load() == SleepState::Suspended) {
+			retry_at_ = now_() + SLEEP_RETRY_INTERVAL; // the retry timed out too: stay suspended
+		} else if (consecutive_timeouts_.fetch_add(1) + 1 >= SLEEP_TIMEOUTS_BEFORE_SUSPENDING) {
+			retry_at_ = now_() + SLEEP_RETRY_INTERVAL;
 			stop_sleeping(SleepState::Suspended,
 					format("the driver did not signal the sleep semaphore within %llu ms, %d frames in a row",
 							static_cast<unsigned long long>(SLEEP_TIMEOUT_NS / 1000000ull), SLEEP_TIMEOUTS_BEFORE_SUSPENDING));
@@ -245,6 +267,16 @@ bool Ll2Device::sleep() {
 		return false;
 	}
 	consecutive_timeouts_ = 0;
+	if (retry) {
+		SleepState suspended = SleepState::Suspended;
+		if (sleep_state_.compare_exchange_strong(suspended, SleepState::Enabled)) {
+			{
+				std::lock_guard<std::mutex> counters(counters_mutex_);
+				sleep_disabled_reason_.clear();
+			}
+			log::info("Reflex sleep resumed: the driver signals the sleep semaphore again");
+		}
+	}
 	return true;
 }
 
@@ -285,22 +317,19 @@ std::vector<FrameReport> Ll2Device::latency_reports() {
 	if (!valid_ || swapchain_ == VK_NULL_HANDLE || !latency_mode_enabled_) {
 		return out;
 	}
-	VkGetLatencyMarkerInfoNV info{};
-	info.sType = VK_STRUCTURE_TYPE_GET_LATENCY_MARKER_INFO_NV;
-	get_timings_(device_, swapchain_, &info); // pTimings == nullptr: returns the available count
-	const uint32_t count = std::min(info.timingCount, MAX_TIMING_REPORTS);
-	if (count == 0) {
-		return out;
-	}
-	std::vector<VkLatencyTimingsFrameReportNV> raw(count);
+	// One call into a fixed array: the driver keeps at most MAX_TIMING_REPORTS frames, writes as many
+	// as it has and returns that number in timingCount (no count query, no scratch allocation).
+	std::array<VkLatencyTimingsFrameReportNV, MAX_TIMING_REPORTS> raw;
 	for (VkLatencyTimingsFrameReportNV &r : raw) {
 		r = {};
 		r.sType = VK_STRUCTURE_TYPE_LATENCY_TIMINGS_FRAME_REPORT_NV;
 	}
-	info.timingCount = count;
+	VkGetLatencyMarkerInfoNV info{};
+	info.sType = VK_STRUCTURE_TYPE_GET_LATENCY_MARKER_INFO_NV;
+	info.timingCount = MAX_TIMING_REPORTS;
 	info.pTimings = raw.data();
 	get_timings_(device_, swapchain_, &info);
-	const uint32_t written = std::min(info.timingCount, count);
+	const uint32_t written = std::min(info.timingCount, MAX_TIMING_REPORTS);
 	out.reserve(written);
 	for (uint32_t i = 0; i < written; ++i) {
 		out.push_back(to_report(raw[i]));
@@ -426,8 +455,7 @@ VkResult Ll2Device::present(VkQueue queue, const VkPresentInfoKHR *info, PFN_vkQ
 	// Without the presentId feature the present goes out unstamped; markers still carry the ID.
 	const PresentIdPatch patch(*info, index, present_id_enabled_ ? present_id : 0);
 	if (patch.stamped()) {
-		std::lock_guard<std::mutex> counters(counters_mutex_);
-		counters_.presents_stamped++;
+		hot_.presents_stamped.fetch_add(1, std::memory_order_relaxed);
 	}
 	const VkResult result = next(queue, patch.get());
 	sequencer_.present_end(present_id); // PRESENT_END (no-op without an ID)
@@ -445,8 +473,7 @@ VkResult Ll2Device::submit(VkQueue queue, uint32_t count, const VkSubmitInfo *su
 	}
 	const SubmitTagPatch patch(submits, count, frame_id);
 	if (patch.tagged() > 0) {
-		std::lock_guard<std::mutex> counters(counters_mutex_);
-		counters_.submits_tagged += patch.tagged();
+		hot_.submits_tagged.fetch_add(patch.tagged(), std::memory_order_relaxed);
 	}
 	return next(queue, count, patch.get(), fence);
 }
@@ -457,6 +484,7 @@ DeviceState Ll2Device::state() {
 		std::shared_lock lock(swapchain_mutex_);
 		s.has_swapchain = swapchain_ != VK_NULL_HANDLE;
 		s.latency_mode_enabled = latency_mode_enabled_;
+		s.requested_mode = mode_.mode;
 	}
 	s.sleep_enabled = sleep_state_.load() == SleepState::Enabled;
 	std::lock_guard<std::mutex> counters(counters_mutex_);
@@ -464,6 +492,14 @@ DeviceState Ll2Device::state() {
 	s.swapchain_note = swapchain_note_;
 	s.sleep_mode_error = sleep_mode_error_;
 	s.counters = counters_;
+	for (size_t i = 0; i < hot_.markers.size(); ++i) {
+		s.counters.markers[i] = hot_.markers[i].load(std::memory_order_relaxed);
+	}
+	s.counters.sleeps_skipped = hot_.sleeps_skipped.load(std::memory_order_relaxed);
+	s.counters.presents_stamped = hot_.presents_stamped.load(std::memory_order_relaxed);
+	s.counters.submits_tagged = hot_.submits_tagged.load(std::memory_order_relaxed);
+	s.counters.present_lock_waits_over_1ms = hot_.present_lock_waits_over_1ms.load(std::memory_order_relaxed);
+	s.counters.present_lock_wait_max_us = hot_.present_lock_wait_max_us.load(std::memory_order_relaxed);
 	return s;
 }
 
@@ -717,6 +753,18 @@ void ReflexFeature::enable_streamline_reflex(const SlReflexApi &api) {
 	log::info("Reflex now runs through NVIDIA Streamline (sl.reflex) for Frame Generation");
 }
 
+std::shared_ptr<SlReflexDevice> ReflexFeature::streamline_device() {
+	std::lock_guard<std::mutex> lock(mutex_);
+	return sl_device_;
+}
+
+vk::QueueHooks &streamline_present_hooks() {
+	// Never destroyed, like ReflexFeature: the layer may call it during process teardown.
+	static SlPresentHooks *hooks =
+			new SlPresentHooks([]() -> std::shared_ptr<ReflexDevice> { return ReflexFeature::get().streamline_device(); });
+	return *hooks;
+}
+
 void ReflexFeature::disable_streamline_reflex() {
 	std::lock_guard<std::mutex> lock(mutex_);
 	sl_device_.reset();
@@ -757,10 +805,14 @@ ReflexFeature::Status ReflexFeature::status() {
 			return s;
 		}
 		s.supported = true;
+		// Like the LL2 backend, "active" means the device drives Reflex, in every mode (with Frame
+		// Generation, mode Off is applied as On: NVIDIA requires Reflex for DLSS-G).
 		const DeviceState st = sl->state();
 		s.active = st.latency_mode_enabled;
 		if (!s.active) {
-			s.reason = "Reflex (sl.reflex) is loaded for Frame Generation but off";
+			s.reason = "Reflex (sl.reflex) is loaded for Frame Generation but its functions are incomplete";
+		} else if (!st.sleep_mode_error.empty()) {
+			s.reason = st.sleep_mode_error;
 		}
 		return s;
 	}

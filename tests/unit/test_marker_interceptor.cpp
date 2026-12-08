@@ -4,6 +4,7 @@
 #include "vk/marker_interceptor.h"
 #include "test_framework.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -453,4 +454,73 @@ TEST(interceptor_is_consistent_across_threads) {
 	CHECK_EQ(mi.stats().substituted, static_cast<uint64_t>(THREADS * ITERATIONS));
 	CHECK_EQ(mi.tracked_command_buffers(), static_cast<size_t>(0));
 	g_logging = true;
+}
+
+TEST(interceptor_forwards_but_does_not_record_pushes_without_the_compute_stage) {
+	reset_log();
+	MarkerInterceptor mi;
+	mi.set_next(fakes());
+	FakeRecorder recorder(true);
+	CHECK(mi.add_marker(MARKER, &recorder));
+	mi.bind_pipeline(CB1, VK_PIPELINE_BIND_POINT_COMPUTE, MARKER);
+	uint8_t compute_bytes[8] = { 11, 12, 13, 14, 15, 16, 17, 18 };
+	mi.push_constants(CB1, LAYOUT, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(compute_bytes), compute_bytes);
+	// Graphics-stage pushes on the tracked command buffer: forwarded, never kept.
+	uint8_t graphics_bytes[8] = { 99, 98, 97, 96, 95, 94, 93, 92 };
+	mi.push_constants(CB1, LAYOUT, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(graphics_bytes), graphics_bytes);
+	// One that could not be kept (out of range, and far more than MAX_TRACKED_CALLS of them): as it is
+	// not compute state it must not mark the binding as overflowed.
+	for (size_t i = 0; i < MarkerInterceptor::MAX_TRACKED_CALLS + 4; ++i) {
+		mi.push_constants(CB1, LAYOUT, VK_SHADER_STAGE_VERTEX_BIT, MARKER_MAX_PUSH_BYTES - 4, 16, graphics_bytes);
+	}
+	std::vector<std::string> log = take_log();
+	size_t forwarded_pushes = 0;
+	for (const std::string &line : log) {
+		forwarded_pushes += line.rfind("push ", 0) == 0 ? 1 : 0;
+	}
+	CHECK_EQ(forwarded_pushes, 2 + MarkerInterceptor::MAX_TRACKED_CALLS + 4); // every push reached the next layer
+
+	mi.dispatch(CB1, 2, 2, 1);
+	CHECK_EQ(recorder.calls, 1); // not overflowed: the recorder was asked
+	CHECK_EQ(mi.stats().untracked, 0u);
+	CHECK_EQ(mi.stats().substituted, 1u);
+	CHECK_EQ(recorder.last.push_constants_size, 8u);
+	CHECK_EQ(static_cast<int>(recorder.last.push_constants[0]), 11); // the compute bytes, not the graphics ones
+	// Bound again afterwards: the pipeline and the one compute push, nothing of the graphics pushes.
+	log = take_log();
+	forwarded_pushes = 0;
+	for (const std::string &line : log) {
+		if (line.rfind("push ", 0) == 0) {
+			++forwarded_pushes;
+			CHECK(line.find("stages=" + std::to_string(VK_SHADER_STAGE_COMPUTE_BIT) + " ") != std::string::npos);
+			CHECK(line.find("first=11") != std::string::npos);
+		}
+	}
+	CHECK_EQ(forwarded_pushes, size_t(1));
+	CHECK_EQ(g_forwarded_dispatches.load(), 0u);
+}
+
+TEST(interceptor_keeps_the_tracked_state_for_a_second_dispatch_without_copying_it_away) {
+	// The state is moved out for the recorder and moved back: a second and third dispatch in the same
+	// compute list see the same sets and push constants, and the state is bound again each time.
+	reset_log();
+	MarkerInterceptor mi;
+	mi.set_next(fakes());
+	FakeRecorder recorder(true);
+	CHECK(mi.add_marker(MARKER, &recorder));
+	record_marker_list(mi, CB1);
+	const std::vector<std::string> first = take_log();
+	for (int i = 0; i < 2; ++i) {
+		mi.dispatch(CB1, 8, 4, 1);
+		CHECK_EQ(recorder.calls, 2 + i);
+		CHECK_EQ(recorder.last.push_constants_size, 48u);
+		CHECK_EQ(static_cast<int>(recorder.last.push_constants[47]), 48);
+		CHECK(recorder.last.sets[0] == SET0);
+		const std::vector<std::string> again = take_log();
+		// recorder, then pipeline + sets + push bound again: the tail of the first list's log.
+		CHECK_EQ(again.size(), size_t(4));
+		CHECK(again.size() == 4 && first.size() >= 4 && std::equal(again.begin(), again.end(), first.end() - 4));
+	}
+	CHECK_EQ(mi.stats().substituted, 3u);
+	CHECK_EQ(mi.tracked_command_buffers(), size_t(1));
 }

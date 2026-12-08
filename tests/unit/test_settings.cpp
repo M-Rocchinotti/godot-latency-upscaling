@@ -162,3 +162,32 @@ TEST(loader_name_matches_only_the_vulkan_loader) {
 	CHECK(!is_vulkan_loader_name("d3d12.dll"));
 	CHECK(!is_vulkan_loader_name(L"sl.interposer.dll"));
 }
+
+TEST(settings_fg_multiplier_rejects_values_outside_the_int_range) {
+	// Non-finite and huge values must be rejected by a range check, never converted to int first.
+	const double bad_values[] = { HUGE_VAL, -HUGE_VAL, 1e300, -1e300, -1.0, std::nan(""), 4.5, 5.0 };
+	for (const double value : bad_values) {
+		SettingsLayer good{ "project setting", { { keys::FG_MULTIPLIER, 3.0 } } };
+		SettingsLayer bad{ "env", { { keys::FG_MULTIPLIER, value } } };
+		const ResolvedSettings r = resolve_settings({ good, bad });
+		CHECK_EQ(r.settings.fg_multiplier, 3); // the earlier valid layer stands
+		CHECK_EQ(r.warnings.size(), size_t(1));
+		CHECK(r.source_of.at(keys::FG_MULTIPLIER) == "project setting");
+	}
+	// The same through the override parser (GODOT_LATENCY_UPSCALING_SETTINGS-style text).
+	for (const char *text : { "inf", "1e300", "-1", "nan" }) {
+		std::vector<std::string> warnings;
+		const SettingsLayer layer = parse_settings_override("env", std::string(keys::FG_MULTIPLIER) + "=" + text, warnings);
+		const ResolvedSettings r = resolve_settings({ layer });
+		CHECK_EQ(r.settings.fg_multiplier, 0); // the default (Auto) stands
+		CHECK_EQ(warnings.size() + r.warnings.size(), size_t(1)); // rejected exactly once, by the parser or the resolver
+		CHECK(r.source_of.find(keys::FG_MULTIPLIER) == r.source_of.end());
+	}
+	// The valid ones still pass.
+	for (const double value : { 0.0, 2.0, 3.0, 4.0 }) {
+		SettingsLayer layer{ "env", { { keys::FG_MULTIPLIER, value } } };
+		const ResolvedSettings r = resolve_settings({ layer });
+		CHECK_EQ(r.settings.fg_multiplier, static_cast<int>(value));
+		CHECK(r.warnings.empty());
+	}
+}

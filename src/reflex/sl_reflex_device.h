@@ -15,12 +15,14 @@
 #pragma once
 
 #include "reflex/reflex_device.h"
+#include "vk/queue_hooks.h"
 
 #include <sl.h>
 #include <sl_pcl.h>
 #include <sl_reflex.h>
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -71,10 +73,15 @@ struct SlReflexApi {
 bool to_pcl_marker(Marker marker, sl::PCLMarker &out);
 // Maps the Reflex mode to Streamline's ReflexMode.
 sl::ReflexMode to_sl_reflex_mode(ReflexMode mode);
+// The mode SlReflexDevice applies for a requested one. The device exists only while Frame Generation
+// drives Reflex through sl.reflex, and NVIDIA requires Reflex to be on with DLSS-G, so Off becomes On
+// (low latency); On and On + Boost are kept.
+ReflexMode frame_generation_reflex_mode(ReflexMode requested);
 
 class SlReflexDevice final : public MarkerSink, public ReflexDevice {
 public:
-	// `mode` is applied immediately (slReflexSetOptions).
+	// `mode` is applied immediately (slReflexSetOptions; Off as low latency, see
+	// frame_generation_reflex_mode). The requested mode stays readable in state().requested_mode.
 	SlReflexDevice(const SlReflexApi &api, const SleepMode &mode);
 
 	// --- ReflexDevice ---
@@ -88,15 +95,47 @@ public:
 	void emit_marker(uint64_t frame_id, Marker marker) override; // slPCLSetMarker with the frame's shared token
 
 private:
-	void apply_options_locked();
+	// mutex_ held. Returns true when the caller should log (after unlocking: the log sink may call
+	// back into the addon) that Off was raised to low latency; once per device.
+	bool apply_options_locked();
+	static void log_mode_raised();
 
 	SlReflexApi api_;
 	std::mutex mutex_;
 	SleepMode mode_;
 	bool options_applied_ = false;
+	bool mode_raised_ = false; // Off requested, low latency applied
+	bool raise_logged_ = false;
 	std::string options_error_;
 	Counters counters_;
 	FrameSequencer sequencer_{ *this };
+};
+
+// The queue hooks of Frame Generation mode: PRESENT_START before and PRESENT_END after the host's
+// vkQueuePresentKHR, through the Streamline Reflex device's sequencer (which also sends the frame's
+// RENDERSUBMIT_END first if nothing did, and gives no markers to a present without a new frame), so
+// sl.pcl sees the present. Unlike the LL2 hooks nothing is patched: the present info and every
+// submission reach `next` (Streamline's interposer) exactly as the host passed them, and the
+// swapchain / surface calls pass straight through. While the provider returns no device (Streamline
+// has not handed over sl.reflex, or released it) the present is a pure pass-through too.
+class SlPresentHooks final : public vk::QueueHooks {
+public:
+	// Returns the device whose sequencer gets the present events, or null. Called on every present.
+	using DeviceProvider = std::shared_ptr<ReflexDevice> (*)();
+	explicit SlPresentHooks(DeviceProvider provider) :
+			provider_(provider) {}
+
+	VkResult create_swapchain(VkDevice device, const VkSwapchainCreateInfoKHR *info, const VkAllocationCallbacks *allocator,
+			VkSwapchainKHR *swapchain, PFN_vkCreateSwapchainKHR next) override;
+	void destroy_swapchain(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks *allocator,
+			PFN_vkDestroySwapchainKHR next) override;
+	void destroy_surface(VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks *allocator,
+			PFN_vkDestroySurfaceKHR next) override;
+	VkResult queue_submit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits, VkFence fence, PFN_vkQueueSubmit next) override;
+	VkResult queue_present(VkQueue queue, const VkPresentInfoKHR *info, PFN_vkQueuePresentKHR next) override;
+
+private:
+	DeviceProvider provider_ = nullptr;
 };
 
 } // namespace lu::reflex

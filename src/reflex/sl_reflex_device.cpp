@@ -1,5 +1,7 @@
 #include "reflex/sl_reflex_device.h"
 
+#include "core/log.h"
+
 #include <chrono>
 
 namespace lu::reflex {
@@ -45,6 +47,10 @@ sl::ReflexMode to_sl_reflex_mode(ReflexMode mode) {
 	return sl::ReflexMode::eOff;
 }
 
+ReflexMode frame_generation_reflex_mode(ReflexMode requested) {
+	return requested == ReflexMode::Off ? ReflexMode::On : requested;
+}
+
 sl::FrameToken *FrameTokenSource::advance_locked() {
 	if (mint_ == nullptr) {
 		return current_;
@@ -70,28 +76,49 @@ sl::FrameToken *FrameTokenSource::current() {
 
 SlReflexDevice::SlReflexDevice(const SlReflexApi &api, const SleepMode &mode) :
 		api_(api), mode_(mode) {
-	std::lock_guard<std::mutex> lock(mutex_);
-	apply_options_locked();
+	bool log_raise = false;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		log_raise = apply_options_locked();
+	}
+	if (log_raise) {
+		log_mode_raised();
+	}
 }
 
-void SlReflexDevice::apply_options_locked() {
+bool SlReflexDevice::apply_options_locked() {
+	// mode_ keeps what the user asked for; what is applied is never Off (Frame Generation needs Reflex).
+	mode_raised_ = frame_generation_reflex_mode(mode_.mode) != mode_.mode;
+	const bool log_raise = mode_raised_ && !raise_logged_;
+	raise_logged_ = raise_logged_ || mode_raised_;
 	if (api_.set_options == nullptr) {
 		options_error_ = "the sl.reflex set-options function is missing";
 		options_applied_ = false;
-		return;
+		return log_raise;
 	}
 	sl::ReflexOptions options{};
-	options.mode = to_sl_reflex_mode(mode_.mode);
+	options.mode = to_sl_reflex_mode(frame_generation_reflex_mode(mode_.mode));
 	options.frameLimitUs = mode_.minimum_interval_us; // Reflex's own FPS cap (driver-aware)
 	const sl::Result r = api_.set_options(options);
 	options_applied_ = r == sl::Result::eOk;
 	options_error_ = options_applied_ ? std::string() : std::string("slReflexSetOptions failed");
+	return log_raise;
+}
+
+void SlReflexDevice::log_mode_raised() {
+	log::info("Reflex mode Off is applied as On while Frame Generation is active: DLSS Frame Generation requires Reflex");
 }
 
 void SlReflexDevice::set_sleep_mode(const SleepMode &mode) {
-	std::lock_guard<std::mutex> lock(mutex_);
-	mode_ = mode;
-	apply_options_locked();
+	bool log_raise = false;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		mode_ = mode;
+		log_raise = apply_options_locked();
+	}
+	if (log_raise) {
+		log_mode_raised();
+	}
 }
 
 bool SlReflexDevice::sleep() {
@@ -179,11 +206,51 @@ DeviceState SlReflexDevice::state() {
 	std::lock_guard<std::mutex> lock(mutex_);
 	DeviceState s;
 	s.has_swapchain = true; // Streamline drives the present path when Frame Generation is on
-	s.latency_mode_enabled = mode_.mode != ReflexMode::Off;
+	// "This device is driving Reflex", as Ll2Device reports it: independent of the mode (Off is applied
+	// as low latency here, and the LL2 backend keeps sleeping and sending markers in mode Off too).
+	s.latency_mode_enabled = api_.complete();
+	s.requested_mode = mode_.mode;
+	s.mode_raised_for_frame_generation = mode_raised_;
 	s.sleep_enabled = true;
 	s.sleep_mode_error = options_error_;
 	s.counters = counters_;
 	return s;
+}
+
+// ---------------------------------------------------------------------------------------------
+// SlPresentHooks
+// ---------------------------------------------------------------------------------------------
+
+VkResult SlPresentHooks::create_swapchain(VkDevice device, const VkSwapchainCreateInfoKHR *info,
+		const VkAllocationCallbacks *allocator, VkSwapchainKHR *swapchain, PFN_vkCreateSwapchainKHR next) {
+	return next(device, info, allocator, swapchain);
+}
+
+void SlPresentHooks::destroy_swapchain(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks *allocator,
+		PFN_vkDestroySwapchainKHR next) {
+	next(device, swapchain, allocator);
+}
+
+void SlPresentHooks::destroy_surface(VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks *allocator,
+		PFN_vkDestroySurfaceKHR next) {
+	next(instance, surface, allocator);
+}
+
+VkResult SlPresentHooks::queue_submit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits, VkFence fence,
+		PFN_vkQueueSubmit next) {
+	return next(queue, count, submits, fence); // no submission tags: Streamline attributes the GPU work
+}
+
+VkResult SlPresentHooks::queue_present(VkQueue queue, const VkPresentInfoKHR *info, PFN_vkQueuePresentKHR next) {
+	const std::shared_ptr<ReflexDevice> device = provider_ != nullptr ? provider_() : nullptr;
+	if (!device || info == nullptr) {
+		return next(queue, info);
+	}
+	FrameSequencer &sequencer = device->sequencer();
+	const uint64_t present_id = sequencer.present_begin(); // [RENDERSUBMIT_END] PRESENT_START; 0: no new frame
+	const VkResult result = next(queue, info); // the host's present info, unchanged (no present ID)
+	sequencer.present_end(present_id); // PRESENT_END (no-op without an ID)
+	return result;
 }
 
 } // namespace lu::reflex

@@ -130,4 +130,11 @@ void *select_chain_target(const std::vector<IatSlot> &slots, void *real, bool *m
 	return have ? common : real;
 }
 
+std::string install_failure_reason(const std::string &patch_error) {
+	if (!patch_error.empty()) {
+		return "could not patch the host's import table: " + patch_error;
+	}
+	return "the host executable does not import LoadLibraryA/W or LoadLibraryExA/W from a DLL (unsupported build)";
+}
+
 } // namespace lu::hook
