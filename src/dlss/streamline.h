@@ -43,9 +43,9 @@ public:
 
 	// CORE initialisation: verifies sl.interposer.dll's NVIDIA signature, loads it and initialises
 	// Streamline for Vulkan (no over-the-air updates: only the pinned files run). `project_id`: the
-	// project's GUID-like ID for NGX (dlss/project_id.h). `fg_permitted` (Phase 3, guarded off by
-	// default) also loads the Frame Generation plugins so their functions can be resolved once the
-	// device exists; nothing drives rendering with them yet and the Reflex backend is not switched.
+	// project's GUID-like ID for NGX (dlss/project_id.h). `fg_permitted` (Phase 3, off by default)
+	// also loads the Frame Generation plugins (sl.dlss_g, sl.reflex, sl.pcl), whose functions are
+	// resolved once the device exists; Reflex then runs through sl.reflex.
 	bool load(const std::wstring &runtime_dir, const std::string &project_id, bool fg_permitted, std::string &reason);
 	// Undoes load() while no Vulkan call went through Streamline yet (no GPU supports DLSS).
 	void unload();
@@ -64,15 +64,15 @@ public:
 	bool evaluate(VkCommandBuffer command_buffer, const EvaluateInputs &inputs, std::string &error) override;
 	void set_frame_generation_request(bool on, uint32_t num_frames_to_generate) override;
 	bool frame_generation_runtime(FrameGenerationRuntime &out) const override;
+	void flush_frame_generation_off() override;
 
 	// "DLSS 310.9.1 through Streamline 2.14.1" once initialised, else "".
 	std::string version() const override;
 	// The last warnings / errors Streamline reported (for the status).
 	std::vector<std::string> log_tail() const;
 
-	// Phase 3: whether the Frame Generation plugins were loaded and their functions resolved. It is
-	// never used to drive rendering in this milestone (the Reflex backend is not switched); a later
-	// milestone gates the actual Frame Generation on it.
+	// Phase 3: whether the Frame Generation plugins were loaded and their functions resolved (only then
+	// are DLSS-G's options sent and Reflex driven through sl.reflex).
 	bool frame_generation_ready() const;
 
 private:
@@ -96,9 +96,11 @@ private:
 	bool initialized_ = false; // slInit succeeded
 	bool device_ready_ = false; // the DLSS functions are resolved for the device
 	bool fg_permitted_ = false; // Phase 3: Frame Generation plugins were requested at slInit
-	bool fg_runtime_ready_ = false; // Phase 3: their functions were resolved (not yet driving anything)
+	bool fg_runtime_ready_ = false; // Phase 3: their functions were resolved
 	bool fg_request_on_ = false; // Phase 3: the addon asked for Frame Generation (present-only)
 	uint32_t fg_request_frames_ = 1; // numFramesToGenerate the addon asked for
+	bool fg_sent_on_ = false; // the mode last sent with slDLSSGSetOptions was eOn
+	uint32_t fg_viewport_ = 0; // ... to this viewport (the one evaluate() drives)
 	FrameGenerationRuntime fg_runtime_; // the last slDLSSGGetState snapshot (for the status)
 	// Phase 3: the one frame token per frame, shared by sl.reflex, the SR evaluate and FG. Created
 	// when the Frame Generation plugins are loaded; the SR evaluate uses its current() token then.

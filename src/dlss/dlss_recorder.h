@@ -23,6 +23,7 @@ struct DlssRecorderStats {
 	uint64_t evaluated = 0;
 	uint64_t missing_job = 0;
 	uint64_t failed = 0; // the provider did not record
+	uint64_t carried_resets = 0; // evaluations that reset the history because the frame before was not evaluated
 	std::string last_error;
 };
 
@@ -43,6 +44,11 @@ private:
 	mutable std::mutex mutex_;
 	UpscalerProvider *provider_ = nullptr;
 	Slot slots_[JOB_SLOTS];
+	// A marker ran without DLSS evaluating it (no job, or the provider failed): DLSS did not see that
+	// frame, and the Upscaler has already cleared its own reset flag for it (the reference upscaler
+	// consumed it). The next evaluation therefore starts from a reset, whatever its job says, so
+	// DLSS never blends history from before the gap (or from before a camera cut that fell into it).
+	bool reset_owed_ = false;
 	DlssRecorderStats stats_;
 };
 

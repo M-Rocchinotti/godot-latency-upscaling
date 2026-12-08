@@ -114,3 +114,48 @@ TEST(dlss_recorder_lets_the_marker_run_when_it_cannot_evaluate) {
 	CHECK_EQ(recorder.stats().failed, 1u);
 	CHECK(recorder.stats().last_error.find("eErrorMissingInputParameter") != std::string::npos);
 }
+
+TEST(dlss_recorder_carries_the_history_reset_over_frames_dlss_did_not_evaluate) {
+	FakeProvider provider;
+	DlssRecorder recorder;
+	recorder.set_provider(&provider);
+
+	// A camera cut on a frame DLSS fails to evaluate: the reference upscaler ran that frame and the
+	// Upscaler cleared its reset flag, so the next job arrives without one. DLSS must still reset.
+	EvaluateInputs cut = inputs(0.0f);
+	cut.reset = true;
+	recorder.set_job(1, cut);
+	provider.succeed = false;
+	CHECK(!recorder.record(dispatch_with_job(1)));
+	CHECK(provider.last.reset); // the failed evaluation was given the cut
+	recorder.set_job(2, inputs(0.1f)); // reset = false
+	CHECK(!recorder.record(dispatch_with_job(2))); // still failing: the reset stays owed
+	CHECK(provider.last.reset);
+	provider.succeed = true;
+	recorder.set_job(3, inputs(0.2f));
+	CHECK(recorder.record(dispatch_with_job(3)));
+	CHECK(provider.last.reset); // carried into the first evaluation that succeeded
+	CHECK_NEAR(provider.last.jitter_x, 0.2f, 0.0); // ... of this frame's own inputs
+	CHECK_EQ(recorder.stats().carried_resets, 1u);
+	// ... and only into that one.
+	recorder.set_job(4, inputs(0.3f));
+	CHECK(recorder.record(dispatch_with_job(4)));
+	CHECK(!provider.last.reset);
+
+	// A frame without a usable job (DLSS did not see it at all) owes a reset too.
+	CHECK(!recorder.record(dispatch_with_job(99)));
+	recorder.set_job(5, inputs(0.4f));
+	CHECK(recorder.record(dispatch_with_job(5)));
+	CHECK(provider.last.reset);
+	CHECK_EQ(recorder.stats().carried_resets, 2u);
+
+	// A job that asks for a reset itself is not counted as carried, and clears what was owed.
+	CHECK(!recorder.record(dispatch_with_job(98)));
+	recorder.set_job(6, cut);
+	CHECK(recorder.record(dispatch_with_job(6)));
+	CHECK(provider.last.reset);
+	CHECK_EQ(recorder.stats().carried_resets, 2u);
+	recorder.set_job(7, inputs(0.5f));
+	CHECK(recorder.record(dispatch_with_job(7)));
+	CHECK(!provider.last.reset);
+}

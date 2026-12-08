@@ -28,8 +28,12 @@ namespace {
 BootState g_state;
 
 // Whether this run will render with Vulkan (Forward+ / Mobile on the Vulkan driver, with a window),
-// judged from the command line and the project settings at CORE initialisation.
-bool vulkan_rendering_expected(std::string &why) {
+// judged from the command line and the project settings at CORE initialisation. `forward_plus`
+// (optional): whether the renderer is Forward+, the only one with a temporal upscaler slot.
+bool vulkan_rendering_expected(std::string &why, bool *forward_plus = nullptr) {
+	if (forward_plus != nullptr) {
+		*forward_plus = false;
+	}
 	const PackedStringArray args = OS::get_singleton()->get_cmdline_args();
 	String method = ProjectSettings::get_singleton()->get_setting("rendering/renderer/rendering_method", "forward_plus");
 	String driver = ProjectSettings::get_singleton()->get_setting("rendering/rendering_device/driver.windows", "vulkan");
@@ -52,6 +56,25 @@ bool vulkan_rendering_expected(std::string &why) {
 	}
 	if (driver != "vulkan") {
 		why = std::string("the ") + driver.utf8().get_data() + " rendering driver is not Vulkan";
+		return false;
+	}
+	if (forward_plus != nullptr) {
+		*forward_plus = method == "forward_plus";
+	}
+	return true;
+}
+
+// Whether DLSS can take over an upscaler slot in this run: a Vulkan run (above) with the Forward+
+// renderer. Godot's FSR2 mode, which the upscaler takes over, only exists there
+// (renderer_viewport.cpp falls back to bilinear scaling in the Mobile renderer), so for Mobile the
+// NVIDIA runtime is not loaded at all. Reflex does not depend on the renderer and keeps working.
+bool dlss_rendering_expected(std::string &why) {
+	bool forward_plus = false;
+	if (!vulkan_rendering_expected(why, &forward_plus)) {
+		return false;
+	}
+	if (!forward_plus) {
+		why = lu::DLSS_NEEDS_FORWARD_PLUS;
 		return false;
 	}
 	return true;
@@ -327,7 +350,43 @@ void bootstrap_core() {
 	const dlss::FgCaps fg_caps = resolve_fg_caps();
 	dlss::FgFeature::get().configure(fg_caps);
 	const bool fg_hardware_supported = dlss::FgFeature::get().status().supported;
-	g_state.fg_permitted = fg_permitted(settings.fg_enabled, settings.fg_mode, fg_hardware_supported);
+
+	// Where the NVIDIA runtime is looked for, and which of its files are there. Needed before the Frame
+	// Generation permit: a permitted Frame Generation routes Reflex through Streamline's sl.reflex, so
+	// without the runtime (or without its Frame Generation files, DLSS, or the Forward+ renderer) the
+	// player would get no Reflex at all. Then Frame Generation is not permitted, Reflex keeps its
+	// VK_NV_low_latency2 path and get_frame_generation_status() says what is missing.
+	const bool nvidia_runtime_wanted = g_state.hook_installed && !g_state.editor;
+	dlss::RuntimeFiles runtime;
+	if (nvidia_runtime_wanted) {
+		std::wstring runtime_dir = dlss::default_runtime_dir();
+#ifdef DEBUG_ENABLED
+		// Tests: another runtime folder (e.g. one with an unsigned interposer, which must be refused).
+		const String test_dir = os->get_environment(ENV_TEST_RUNTIME_DIR);
+		if (!test_dir.is_empty()) {
+			runtime_dir = reinterpret_cast<const wchar_t *>(test_dir.utf16().get_data());
+		}
+#endif
+		runtime = dlss::check_runtime_files(runtime_dir);
+		g_state.dlss_runtime_dir = dlss::to_utf8(runtime.dir);
+		g_state.dlss_runtime_missing = runtime.missing;
+	}
+	std::string fg_block;
+	if (fg_hardware_supported) { // otherwise the hardware's own reason is the answer
+		dlss::FgStartup startup;
+		startup.fg_enabled = settings.fg_enabled;
+		startup.fg_mode_on = settings.fg_mode != FrameGenerationMode::Off;
+		startup.dlss_enabled = settings.dlss_enabled;
+		std::string not_forward_plus;
+		startup.forward_plus = dlss_rendering_expected(not_forward_plus);
+		startup.runtime_dir = g_state.dlss_runtime_dir;
+		startup.missing_files = runtime.missing;
+		const std::vector<std::string> missing_fg = dlss::missing_files(runtime.dir, dlss::fg_files());
+		startup.missing_files.insert(startup.missing_files.end(), missing_fg.begin(), missing_fg.end());
+		fg_block = dlss::fg_startup_block_reason(startup);
+		dlss::FgFeature::get().set_startup_block(fg_block);
+	}
+	g_state.fg_permitted = fg_permitted(settings.fg_enabled, settings.fg_mode, fg_hardware_supported, fg_block.empty());
 
 	reflex::ReflexFeature &reflex = reflex::ReflexFeature::get();
 	if (!g_state.hook_installed) {
@@ -342,35 +401,27 @@ void bootstrap_core() {
 	if (g_state.hook_installed) {
 		vk::register_feature(&reflex);
 		// The LL2 submit/present hooks stamp present IDs and tag submissions for VK_NV_low_latency2.
-		// With Frame Generation on, Reflex runs through Streamline and the present path must fall
-		// straight through to the interposer, so these hooks stay off (ReflexFeature also declines the
-		// device, keeping VK_NV_low_latency2 out of it).
-		if (g_state.reflex_enabled && !g_state.fg_permitted) {
-			vk::set_queue_hooks(&reflex);
+		// With Frame Generation permitted, Reflex runs through Streamline: those hooks stay off
+		// (ReflexFeature also declines the device, keeping VK_NV_low_latency2 out of it) and the present
+		// reaches the interposer exactly as Godot issued it. Only the PRESENT_START / PRESENT_END markers
+		// are put around it (reflex::SlPresentHooks, through sl.pcl): Streamline's DLSS-G guide (8.0)
+		// requires the host to send them with the frame's token, and sl.reflex takes the frame being
+		// presented from PRESENT_START (reflexEntry.cpp: kMarkerPresentFrame).
+		if (g_state.reflex_enabled) {
+			vk::set_queue_hooks(g_state.fg_permitted ? &reflex::streamline_present_hooks() : &reflex);
 		}
 	}
 	// Phase 2, DLSS. The runtime (Streamline + DLSS, fetched by the developer after accepting NVIDIA's
 	// licences) is only loaded when its files are there and a GPU passes the checks; then the host's
 	// Vulkan calls go through Streamline's interposer (see dlss/streamline.h). Otherwise nothing of
 	// NVIDIA's is loaded and the API reports why DLSS is unavailable.
-	if (g_state.hook_installed && !g_state.editor) {
-		std::wstring runtime_dir = dlss::default_runtime_dir();
-#ifdef DEBUG_ENABLED
-		// Tests: another runtime folder (e.g. one with an unsigned interposer, which must be refused).
-		const String test_dir = os->get_environment(ENV_TEST_RUNTIME_DIR);
-		if (!test_dir.is_empty()) {
-			runtime_dir = reinterpret_cast<const wchar_t *>(test_dir.utf16().get_data());
-		}
-#endif
+	if (nvidia_runtime_wanted) {
 		std::vector<std::string> id_warnings;
 		resolve_project_id(id_warnings);
 		for (const std::string &warning : id_warnings) {
 			log::warning("%s", warning.c_str());
 			g_state.resolved.warnings.push_back(warning);
 		}
-		const dlss::RuntimeFiles runtime = dlss::check_runtime_files(runtime_dir);
-		g_state.dlss_runtime_dir = dlss::to_utf8(runtime.dir);
-		g_state.dlss_runtime_missing = runtime.missing;
 		std::string no_backend;
 		dlss::UpscalerProvider *backend = nullptr;
 		if (!settings.dlss_enabled) {
@@ -384,8 +435,9 @@ void bootstrap_core() {
 			}
 			no_backend = "the NVIDIA DLSS runtime is not installed (" + g_state.dlss_runtime_dir + " lacks " + missing +
 					"): get it with Project > Tools > \"Latency & Upscaling: Get the NVIDIA DLSS Runtime\" or tools/fetch_nvidia_sdk.py";
-		} else if (!vulkan_rendering_expected(no_backend)) {
-			// Nothing to upscale: the NVIDIA runtime stays unloaded.
+		} else if (!dlss_rendering_expected(no_backend)) {
+			// Nothing to upscale (no Vulkan, or a renderer without an upscaler slot): the NVIDIA runtime
+			// stays unloaded.
 		} else {
 			bool force = false;
 #ifdef DEBUG_ENABLED
@@ -434,8 +486,16 @@ void bootstrap_core() {
 		g_state.fg_reason = fg_status.reason; // why the hardware cannot run Frame Generation
 	} else if (g_state.fg_permitted) {
 		g_state.fg_reason = "hardware-capable and permitted by settings";
+		if (!g_state.dlss_streamline) {
+			// Permitted, so Reflex was routed through sl.reflex, but the NVIDIA runtime did not load after
+			// all (its signature, slInit or Streamline's own GPU verdict): this run has neither.
+			g_state.fg_reason = "permitted, but the NVIDIA runtime could not be loaded (" + g_state.dlss_runtime_reason +
+					"): no Frame Generation and no Reflex in this run";
+			dlss::FgFeature::get().set_startup_block("the NVIDIA runtime could not be loaded: " + g_state.dlss_runtime_reason);
+			log::warning("Frame Generation: %s", g_state.fg_reason.c_str());
+		}
 	} else {
-		g_state.fg_reason = settings.fg_enabled ? "hardware-capable, but fg/mode is Off" : "hardware-capable, but fg/enabled is off";
+		g_state.fg_reason = "hardware-capable, but not prepared: " + fg_block;
 	}
 	log::info("Frame Generation: %s", g_state.fg_reason.c_str());
 

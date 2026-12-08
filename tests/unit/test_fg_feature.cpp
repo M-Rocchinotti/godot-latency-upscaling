@@ -7,6 +7,9 @@
 #include "core/settings.h"
 #include "test_framework.h"
 
+#include <sl.h>
+#include <sl_dlss_g.h>
+
 #include <string>
 
 using namespace lu;
@@ -66,6 +69,32 @@ TEST(fg_classifier_places_real_adapter_names) {
 	CHECK(classify_nvidia_architecture(AMD, "AMD Radeon RX 7900 XTX", 0) == NvArchitecture::Unknown);
 	CHECK(classify_nvidia_architecture(INTEL, "Intel Arc A770", 0) == NvArchitecture::Unknown);
 	CHECK(classify_nvidia_architecture(NV, "NVIDIA RTX A6000", 0) == NvArchitecture::Unknown); // Ampere workstation
+}
+
+TEST(fg_classifier_does_not_take_turing_workstation_cards_for_rtx_40_or_50) {
+	// "Quadro RTX 4000 / 5000" are Turing (2018): the GeForce number rules would call them Ada /
+	// Blackwell and permit Frame Generation on a GPU that cannot run it.
+	CHECK(classify_nvidia_architecture(NV, "Quadro RTX 4000", 0) == NvArchitecture::PreAda);
+	CHECK(classify_nvidia_architecture(NV, "Quadro RTX 5000", 0) == NvArchitecture::PreAda);
+	CHECK(classify_nvidia_architecture(NV, "Quadro RTX 4000 with Max-Q Design", 0) == NvArchitecture::PreAda);
+	CHECK(classify_nvidia_architecture(NV, "NVIDIA Quadro RTX 8000", 0) == NvArchitecture::PreAda);
+	// Other cards without a GeForce number: never Ada or newer.
+	CHECK(classify_nvidia_architecture(NV, "NVIDIA RTX A4000", 0) == NvArchitecture::Unknown); // Ampere
+	CHECK(classify_nvidia_architecture(NV, "NVIDIA TITAN RTX", 0) == NvArchitecture::Unknown); // Turing
+	for (const char *name : { "Quadro RTX 4000", "Quadro RTX 5000", "Quadro RTX 4000 with Max-Q Design", "NVIDIA RTX A4000",
+				 "NVIDIA TITAN RTX" }) {
+		CHECK(!check_frame_generation(caps_for(NV, name)).empty());
+		CHECK_EQ(max_multiplier_for(classify_nvidia_architecture(NV, name, 0)), 1);
+	}
+	// The Ada workstation cards with the same numbers stay Ada.
+	CHECK(classify_nvidia_architecture(NV, "NVIDIA RTX 4000 Ada Generation", 0) == NvArchitecture::Ada);
+	CHECK(classify_nvidia_architecture(NV, "NVIDIA RTX 5000 Ada Generation", 0) == NvArchitecture::Ada);
+	CHECK(check_frame_generation(caps_for(NV, "NVIDIA RTX 4000 Ada Generation")).empty());
+	CHECK(check_frame_generation(caps_for(NV, "NVIDIA RTX 5000 Ada Generation")).empty());
+	CHECK_EQ(std::string(nv_architecture_name(NvArchitecture::PreAda)), std::string("pre-Ada"));
+	CHECK_EQ(std::string(nv_architecture_name(NvArchitecture::Ada)), std::string("Ada"));
+	CHECK_EQ(std::string(nv_architecture_name(NvArchitecture::Blackwell)), std::string("Blackwell"));
+	CHECK_EQ(std::string(nv_architecture_name(NvArchitecture::Unknown)), std::string("unknown"));
 }
 
 TEST(fg_max_multiplier_by_architecture) {
@@ -158,11 +187,98 @@ TEST(fg_num_frames_to_generate_maps_the_multiplier) {
 }
 
 TEST(fg_availability_decides_when_to_drive) {
-	CHECK(fg_availability(false, true, true, false) == FgAvailability::Unavailable); // not RTX 40+
-	CHECK(fg_availability(true, false, true, false) == FgAvailability::Off); // supported but off
-	CHECK(fg_availability(true, true, false, false) == FgAvailability::NeedsUpscaler); // on, no DLSS/DLAA
-	CHECK(fg_availability(true, true, true, true) == FgAvailability::NeedsVSyncOff); // on, upscaling, VSync on
-	CHECK(fg_availability(true, true, true, false) == FgAvailability::Driving); // on, upscaling, VSync off
+	CHECK(fg_availability(false, true, true, false, false) == FgAvailability::Unavailable); // not RTX 40+, or not loaded
+	CHECK(fg_availability(true, false, true, false, false) == FgAvailability::Off); // available but off
+	CHECK(fg_availability(true, true, false, false, false) == FgAvailability::NeedsUpscaler); // on, no DLSS/DLAA frame
+	CHECK(fg_availability(true, true, true, true, false) == FgAvailability::NeedsVSyncOff); // on, upscaling, VSync on
+	CHECK(fg_availability(true, true, true, false, false) == FgAvailability::Driving); // on, upscaling, VSync off
+}
+
+TEST(fg_availability_refuses_a_separate_render_thread) {
+	// The frame token is advanced on the main thread and read by the render thread: one frame only
+	// when both are the same thread. Everything else being right, the separate thread model refuses.
+	CHECK(fg_availability(true, true, true, false, true) == FgAvailability::NeedsDefaultThreadModel);
+	CHECK(fg_availability(true, true, false, true, true) == FgAvailability::NeedsDefaultThreadModel); // before the other needs
+	// It is not the reason while Frame Generation is unavailable or off anyway.
+	CHECK(fg_availability(false, true, true, false, true) == FgAvailability::Unavailable);
+	CHECK(fg_availability(true, false, true, false, true) == FgAvailability::Off);
+}
+
+TEST(fg_off_is_sent_once_when_the_request_is_lowered_without_an_evaluation) {
+	CHECK(fg_off_needed(true, false)); // eOn was sent, the request is off now: send eOff
+	CHECK(!fg_off_needed(false, false)); // never on, or an evaluation already sent eOff: nothing new is called
+	CHECK(!fg_off_needed(true, true)); // still wanted
+	CHECK(!fg_off_needed(false, true)); // the next evaluation switches it on
+}
+
+TEST(fg_runtime_status_names_every_dlssg_status_bit) {
+	CHECK_EQ(fg_runtime_status_text(static_cast<uint32_t>(sl::DLSSGStatus::eOk), 0), std::string());
+	CHECK_EQ(fg_runtime_status_text(static_cast<uint32_t>(sl::DLSSGStatus::eFailReflexNotDetectedAtRuntime), 0),
+			std::string("Reflex is not active"));
+	CHECK_EQ(fg_runtime_status_text(static_cast<uint32_t>(sl::DLSSGStatus::eFailResolutionTooLow), 0),
+			std::string("the output resolution is too low"));
+	CHECK_EQ(fg_runtime_status_text(static_cast<uint32_t>(sl::DLSSGStatus::eFailResolutionTooLow), 32),
+			std::string("the output resolution is too low (Frame Generation needs at least 32 pixels in width and height)"));
+	CHECK_EQ(fg_runtime_status_text(static_cast<uint32_t>(sl::DLSSGStatus::eFailHDRFormatNotSupported), 0),
+			std::string("the swap-chain format is not supported"));
+	CHECK_EQ(fg_runtime_status_text(static_cast<uint32_t>(sl::DLSSGStatus::eFailCommonConstantsInvalid), 0),
+			std::string("the camera constants of the frame are invalid"));
+	CHECK_EQ(fg_runtime_status_text(static_cast<uint32_t>(sl::DLSSGStatus::eFailGetCurrentBackBufferIndexNotCalled), 0),
+			std::string("the back-buffer index was not queried (a Direct3D requirement)"));
+	CHECK_EQ(fg_runtime_status_text(static_cast<uint32_t>(sl::DLSSGStatus::eReserved5), 0),
+			std::string("Frame Generation reported a problem (status 0x20)"));
+	// Every bit of the header has its own text, and a bit the header does not know is reported by value.
+	const uint32_t all = static_cast<uint32_t>(sl::DLSSGStatus::eAll);
+	int parts = 0;
+	for (uint32_t bit = 1; bit != 0 && bit <= all; bit <<= 1) {
+		if ((all & bit) != 0) {
+			CHECK(!fg_runtime_status_text(bit, 0).empty());
+			++parts;
+		}
+	}
+	CHECK_EQ(parts, 6);
+	CHECK_EQ(fg_runtime_status_text(1u << 9, 0), std::string("Frame Generation reported a problem (status 0x200)"));
+	// Several bits: every reason, joined.
+	const std::string both = fg_runtime_status_text(static_cast<uint32_t>(sl::DLSSGStatus::eFailReflexNotDetectedAtRuntime) |
+					static_cast<uint32_t>(sl::DLSSGStatus::eFailCommonConstantsInvalid),
+			0);
+	CHECK_EQ(both, std::string("Reflex is not active; the camera constants of the frame are invalid"));
+	const std::string everything = fg_runtime_status_text(all, 128);
+	CHECK(everything.find("at least 128 pixels") != std::string::npos);
+	CHECK(everything.find("status 0x20") != std::string::npos);
+}
+
+TEST(fg_startup_block_names_what_keeps_frame_generation_from_loading) {
+	FgStartup ready;
+	ready.fg_enabled = true;
+	ready.fg_mode_on = true;
+	ready.dlss_enabled = true;
+	ready.forward_plus = true;
+	ready.runtime_dir = "C:/game/nvidia";
+	CHECK(fg_startup_block_reason(ready).empty());
+
+	FgStartup s = ready;
+	s.fg_enabled = false;
+	CHECK(fg_startup_block_reason(s).find("latency_upscaling/fg/enabled") != std::string::npos);
+	s = ready;
+	s.fg_mode_on = false;
+	CHECK(fg_startup_block_reason(s).find("latency_upscaling/fg/mode was Off") == 0);
+	s = ready;
+	s.dlss_enabled = false;
+	CHECK(fg_startup_block_reason(s).find("DLSS was disabled when the game started") == 0);
+	s = ready;
+	s.forward_plus = false;
+	CHECK(fg_startup_block_reason(s).find("needs the Forward+ renderer") != std::string::npos);
+	// The runtime folder lacks Frame Generation's files (or does not exist: then it lacks them all).
+	s = ready;
+	s.missing_files = { "sl.dlss_g.dll", "nvngx_dlssg.dll" };
+	CHECK_EQ(fg_startup_block_reason(s),
+			std::string("the NVIDIA Frame Generation runtime files are missing: sl.dlss_g.dll, nvngx_dlssg.dll (looked in C:/game/nvidia)"));
+	s.runtime_dir.clear();
+	CHECK_EQ(fg_startup_block_reason(s), std::string("the NVIDIA Frame Generation runtime files are missing: sl.dlss_g.dll, nvngx_dlssg.dll"));
+	// The settings come first: they are what the developer changes, with or without the files.
+	s.fg_enabled = false;
+	CHECK(fg_startup_block_reason(s).find("was not enabled when the game started") != std::string::npos);
 }
 
 TEST(fg_ui_recomposition_needs_fg_driving_and_both_layers) {
@@ -203,19 +319,25 @@ TEST(fg_permitted_requires_both_the_settings_and_the_hardware) {
 	CHECK(!gtx1080); // the dev box (Pascal) does not
 	CHECK(!amd);
 
-	// FG-capable hardware + the game's project.godot (fg/enabled=true, fg/mode=On): permitted.
-	CHECK(fg_permitted(true, FrameGenerationMode::On, rtx40));
+	// FG-capable hardware + the game's project.godot (fg/enabled=true, fg/mode=On) + a run that can
+	// load it (fg_startup_block_reason() empty): permitted.
+	CHECK(fg_permitted(true, FrameGenerationMode::On, rtx40, true));
+
+	// The NVIDIA runtime (or its Frame Generation files) missing, DLSS disabled or not Forward+: not
+	// permitted, so Reflex keeps its VK_NV_low_latency2 path instead of being routed through an
+	// sl.reflex that cannot load (which left the player without Reflex).
+	CHECK(!fg_permitted(true, FrameGenerationMode::On, rtx40, false));
 
 	// The crux of Blocker #1: the SAME enabled settings DO NOT permit Frame Generation on a non-FG GPU,
 	// so adding fg/enabled=true to project.godot leaves the GTX 1080 / RTX 20-30 / AMD / Intel player
 	// byte-identical to Frame Generation off — fg_permitted is false, so the Reflex LL2 path stays, no
 	// FG plugins are requested and the device is not modified.
-	CHECK(!fg_permitted(true, FrameGenerationMode::On, gtx1080));
-	CHECK(!fg_permitted(true, FrameGenerationMode::On, amd));
+	CHECK(!fg_permitted(true, FrameGenerationMode::On, gtx1080, true));
+	CHECK(!fg_permitted(true, FrameGenerationMode::On, amd, true));
 
 	// Each settings term is still required even on FG-capable hardware.
-	CHECK(!fg_permitted(false, FrameGenerationMode::On, rtx40)); // fg/enabled off
-	CHECK(!fg_permitted(true, FrameGenerationMode::Off, rtx40)); // fg/mode Off
+	CHECK(!fg_permitted(false, FrameGenerationMode::On, rtx40, true)); // fg/enabled off
+	CHECK(!fg_permitted(true, FrameGenerationMode::Off, rtx40, true)); // fg/mode Off
 }
 
 TEST(fg_feature_reports_the_configured_caps) {
@@ -239,6 +361,25 @@ TEST(fg_feature_reports_the_configured_caps) {
 	feature.configure(caps_for(NV, "NVIDIA GeForce RTX 5090"));
 	s = feature.status();
 	CHECK(s.supported);
+	CHECK(s.available); // nothing blocks it at startup
+	CHECK(s.reason.empty());
 	CHECK(!s.active);
 	CHECK_EQ(s.max_multiplier, 4);
+	CHECK(feature.caps().architecture == NvArchitecture::Blackwell);
+	CHECK_EQ(feature.caps().driver_major, 591u);
+
+	// The hardware could, but this run did not load it (e.g. the runtime files are missing): still
+	// "supported" (the hardware's answer), not available, with the reason.
+	feature.set_startup_block("the NVIDIA Frame Generation runtime files are missing: sl.dlss_g.dll");
+	s = feature.status();
+	CHECK(s.supported);
+	CHECK(!s.available);
+	CHECK_EQ(s.reason, std::string("the NVIDIA Frame Generation runtime files are missing: sl.dlss_g.dll"));
+	CHECK_EQ(s.max_multiplier, 4);
+	// On hardware that cannot run it the hardware's reason wins, and nothing is available.
+	feature.configure(caps_for(NV, "NVIDIA GeForce GTX 1080"));
+	s = feature.status();
+	CHECK(!s.supported);
+	CHECK(!s.available);
+	CHECK(s.reason.find("does not support Frame Generation") != std::string::npos);
 }

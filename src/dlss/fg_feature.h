@@ -2,12 +2,12 @@
 //
 // Frame Generation (and Multi Frame Generation on GeForce RTX 50) needs a GeForce RTX 40 series
 // (Ada) GPU or newer, a recent NVIDIA driver and Windows 10 20H1+ with hardware-accelerated GPU
-// scheduling. Milestone H2 fills FgCaps with the REAL GPU the plugin sees at start-up (vendor,
-// architecture and driver from the gpu_precheck adapter probe, dlss::check_adapters /
-// dlss::nvidia_driver_version, reused), still guarded off: no Streamline Frame Generation feature
-// is loaded and the Reflex backend is not switched (that is H3/H5). The OS / HAGS requirement is
-// not probed yet (its real gate belongs to the milestone that loads Frame Generation), so os_known
-// is false and a capable GPU is not refused on OS grounds here.
+// scheduling. FgCaps holds the REAL GPU the plugin sees at start-up (vendor, architecture and driver
+// from the gpu_precheck adapter probe, dlss::check_adapters / dlss::nvidia_driver_version, reused).
+// The OS / HAGS requirement is not probed (Streamline's own verdict covers it when the runtime
+// loads), so os_known is false and a capable GPU is not refused on OS grounds here. Whether a
+// capable run really prepares Frame Generation at startup is fg_startup_block_reason(); whether it
+// is driven in a frame is fg_availability().
 //
 // check_frame_generation() is the real capability logic. It is unit-tested with injected fake caps
 // (dlss::FgCaps); bootstrap.cpp builds the real caps. The status wording mirrors dlss::DlssFeature /
@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace lu::dlss {
 
@@ -50,8 +51,12 @@ struct FgCaps {
 
 // The NVIDIA GPU architecture from the adapter's vendor, name and device ID (pure, unit-tested).
 // Non-NVIDIA -> Unknown. GeForce RTX 50xx -> Blackwell, RTX 40xx (or an "Ada" name) -> Ada, RTX
-// 30xx / 20xx and every GTX -> PreAda; an NVIDIA name it cannot place -> Unknown (conservative).
+// 30xx / 20xx, every GTX and every Quadro (the "Quadro RTX 4000 / 5000 / 6000 / 8000" are Turing,
+// whatever their number suggests) -> PreAda; an NVIDIA name it cannot place -> Unknown (conservative).
 NvArchitecture classify_nvidia_architecture(uint32_t vendor_id, const std::string &name, uint32_t device_id);
+
+// "unknown", "pre-Ada", "Ada" or "Blackwell" (for the status).
+const char *nv_architecture_name(NvArchitecture architecture);
 
 // The highest frame-generation multiplier an architecture offers: 1 = no Frame Generation, 2 = Ada
 // Frame Generation, 4 = Blackwell Multi Frame Generation. A conservative guess used until the
@@ -72,13 +77,46 @@ uint32_t fg_num_frames_to_generate(int mfg_multiplier, uint32_t num_frames_to_ge
 // Whether and why Frame Generation runs, given the capability and the live state. Pure, unit-tested;
 // the public API maps it to the status string (and drives Frame Generation only for Driving).
 enum class FgAvailability {
-	Unavailable, // the hardware / driver / OS cannot run Frame Generation (non-RTX, etc.)
-	Off, // supported, but frame_generation is Off
+	Unavailable, // the hardware / driver / OS cannot run Frame Generation (non-RTX, etc.), or this run did not load it
+	Off, // available, but frame_generation is Off
+	NeedsDefaultThreadModel, // on, but Godot renders on a separate thread (see below)
 	NeedsUpscaler, // on, but no DLSS Super Resolution / DLAA upscaler is active (Frame Generation rides on it)
 	NeedsVSyncOff, // on and upscaling, but VSync is on (Frame Generation needs VSync off on Vulkan)
 	Driving, // on, upscaling, VSync off: Frame Generation is driven
 };
-FgAvailability fg_availability(bool supported, bool fg_mode_on, bool sr_active, bool vsync_on);
+// `available`: FgStatus::available (the hardware can run it and this run loaded it). `sr_active`: a
+// DLSS frame was really upscaled just now (not merely "DLSS is enabled"), so a menu without a 3D
+// camera lowers the request. `separate_render_thread`: Godot's "Separate" thread model; the one
+// Streamline frame token per frame is advanced on the main thread at the Reflex sleep and read by the
+// render thread, which is only one frame when both are the same thread.
+FgAvailability fg_availability(bool available, bool fg_mode_on, bool sr_active, bool vsync_on, bool separate_render_thread);
+
+// Whether slDLSSGSetOptions(eOff) has to be sent now, outside an evaluation. Frame Generation's
+// options are only sent from inside the Super Resolution evaluation, so when the request is lowered
+// and no evaluation follows (a menu without a 3D camera, DLSS disabled at run time, Auto below
+// 1080p) DLSS-G would keep interpolating stale frames. `last_sent_on`: the mode last sent to
+// Streamline was eOn. Nothing is sent when Frame Generation was never switched on.
+bool fg_off_needed(bool last_sent_on, bool request_on);
+
+// Why DLSS-G is not generating, from DLSSGState::status (a bit mask, sl_dlss_g.h DLSSGStatus) and
+// DLSSGState::minWidthOrHeight. "" for eOk; several set bits are joined with "; "; bits this addon
+// does not know are reported with their value.
+std::string fg_runtime_status_text(uint32_t status_bits, uint32_t min_width_or_height);
+
+// What decides, at startup, whether a hardware-capable run prepares Frame Generation.
+struct FgStartup {
+	bool fg_enabled = false; // latency_upscaling/fg/enabled
+	bool fg_mode_on = false; // latency_upscaling/fg/mode is not Off
+	bool dlss_enabled = false; // latency_upscaling/dlss/enabled (the NVIDIA runtime is only loaded then)
+	bool forward_plus = false; // the Forward+ renderer on Vulkan with a window (DLSS's upscaler slot)
+	std::string runtime_dir; // where the NVIDIA runtime is looked for (UTF-8)
+	std::vector<std::string> missing_files; // its Super Resolution and Frame Generation files not found there
+};
+// "" when Frame Generation may be prepared (the FG plugins requested from Streamline, Reflex routed
+// through sl.reflex), else why not, worded for get_frame_generation_status() ("unavailable: <this>").
+// Pure, unit-tested. The checks that need no runtime come first, so the reason names what the
+// developer has to change.
+std::string fg_startup_block_reason(const FgStartup &startup);
 
 // DLSS Frame Generation HUD-less recomposition (milestone H6). By default Frame Generation
 // interpolates the composited backbuffer (3D + UI), so the UI ghosts on generated frames. When the
@@ -104,8 +142,11 @@ std::string check_frame_generation(const FgCaps &caps);
 
 struct FgStatus {
 	bool supported = false; // the hardware / driver / OS could run Frame Generation
-	bool active = false; // Frame Generation is generating frames now (never in milestone H1)
-	std::string reason; // why not (when !supported or !active)
+	// ... and this run prepared it at startup (fg_startup_block_reason() was empty). Only then can
+	// frame_generation = On do anything.
+	bool available = false;
+	bool active = false; // always false here: the live state comes from the DLSS backend
+	std::string reason; // why it is not available ("" when it is)
 	int max_multiplier = 1; // the highest multiplier the hardware offers (1 = none)
 };
 
@@ -124,11 +165,17 @@ public:
 	// the guess only while Frame Generation is supported.
 	void set_runtime_max_multiplier(int multiplier);
 
+	// CORE initialisation, after configure(): why this run does not prepare Frame Generation although
+	// the hardware could run it (fg_startup_block_reason()); "" when it does.
+	void set_startup_block(const std::string &reason);
+
 	FgStatus status() const;
+	FgCaps caps() const; // what configure() was given (for the status)
 
 private:
 	mutable std::mutex mutex_;
 	FgCaps caps_;
+	std::string startup_block_;
 	int runtime_max_multiplier_ = 0; // 0 = not reported yet; use the architecture guess
 };
 

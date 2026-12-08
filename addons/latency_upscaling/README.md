@@ -46,8 +46,8 @@ missing it shows the licence files of the pinned NVIDIA release (checked against
 `nvidia_runtime.lock.json`), the download size and folder, and downloads only after you accept the
 NVIDIA RTX SDKs licence (Streamline's own is MIT); it records who accepted, when and how in
 `bin/nvidia/licence_acceptance.json`. The dialog opens when the plugin gets enabled, once per
-editor session when the editor starts while the runtime is still missing (everyone who clones the
-project fetches the runtime once), and any time from Project > Tools > "Latency & Upscaling: Get
+project on a machine when the editor starts while the runtime is still missing (everyone who
+clones the project is asked once, not at every start), and any time from Project > Tools > "Latency & Upscaling: Get
 the NVIDIA DLSS Runtime...". It is the way to get the runtime when the addon was installed from
 the release zip. The command-line twin is not in the zip: it needs a clone of the
 godot-latency-upscaling repository, where

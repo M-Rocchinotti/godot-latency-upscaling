@@ -7,6 +7,7 @@
 #include "dlss/dlss_feature.h"
 #include "dlss/fg_feature.h"
 #include "godot/bootstrap.h"
+#include "reflex/frame_limiter.h"
 #include "reflex/latency_stats.h"
 #include "reflex/reflex_ll2.h"
 #include "vk/dispatch.h"
@@ -15,6 +16,7 @@
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/input.hpp>
 #include <godot_cpp/classes/main_loop.hpp>
+#include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/classes/resource.hpp>
@@ -24,6 +26,8 @@
 #include <godot_cpp/variant/callable_method_pointer.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 
+#include <chrono>
+
 using namespace godot;
 
 namespace lu {
@@ -32,6 +36,15 @@ namespace {
 constexpr const char *OVERLAY_SCRIPT = "res://addons/latency_upscaling/overlay/latency_overlay.gd";
 constexpr const char *OVERLAY_NODE_NAME = "LatencyUpscalingLatencyOverlay";
 constexpr const char *EXPORT_CHECK_SCRIPT = "res://addons/latency_upscaling/nvidia_runtime_export_check.gd";
+// The Reflex and Frame Generation status texts are compared for the *_changed signals every this
+// many frames (building them takes locks and strings); the DLSS status and the render size are
+// compared every frame, as integers.
+constexpr int SLOW_STATUS_POLL_FRAMES = 15;
+
+uint64_t steady_now_us() {
+	return static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
 
 PackedStringArray to_packed(const std::vector<std::string> &list) {
 	PackedStringArray out;
@@ -85,6 +98,7 @@ LatencyUpscaling::LatencyUpscaling() {
 	const Settings &settings = boot_state().resolved.settings;
 	mode_ = static_cast<ReflexMode>(settings.reflex_mode);
 	fps_limit_ = settings.reflex_fps_limit;
+	fps_interval_us_ = fps_limit_to_interval_us(fps_limit_);
 	flash_marker_ = settings.reflex_flash_indicator;
 	fg_mode_ = static_cast<FrameGenerationMode>(settings.fg_mode);
 	mfg_multiplier_ = settings.fg_multiplier;
@@ -121,6 +135,11 @@ void LatencyUpscaling::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_dlss_preset", "preset"), &LatencyUpscaling::set_dlss_preset);
 	ClassDB::bind_method(D_METHOD("get_dlss_preset"), &LatencyUpscaling::get_dlss_preset);
 	ClassDB::bind_method(D_METHOD("reset_dlss_history"), &LatencyUpscaling::reset_dlss_history);
+	ClassDB::bind_method(D_METHOD("get_render_size"), &LatencyUpscaling::get_render_size);
+	ClassDB::bind_method(D_METHOD("get_target_size"), &LatencyUpscaling::get_target_size);
+	ClassDB::bind_method(D_METHOD("get_render_scale"), &LatencyUpscaling::get_render_scale);
+	// From NVIDIA's ratio table; the DLSS runtime may pick a size that differs by a pixel or two.
+	ClassDB::bind_method(D_METHOD("get_dlss_render_size", "quality", "target_size"), &LatencyUpscaling::get_dlss_render_size);
 	ClassDB::bind_method(D_METHOD("is_frame_generation_supported"), &LatencyUpscaling::is_frame_generation_supported);
 	ClassDB::bind_method(D_METHOD("is_frame_generation_active"), &LatencyUpscaling::is_frame_generation_active);
 	ClassDB::bind_method(D_METHOD("is_frame_generation_recomposing"), &LatencyUpscaling::is_frame_generation_recomposing);
@@ -144,7 +163,7 @@ void LatencyUpscaling::_bind_methods() {
 #endif
 
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "reflex_mode", PROPERTY_HINT_ENUM, "Off,On,On + Boost"), "set_reflex_mode", "get_reflex_mode");
-	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "reflex_fps_limit", PROPERTY_HINT_RANGE, "0,1000,1"), "set_reflex_fps_limit", "get_reflex_fps_limit");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "reflex_fps_limit", PROPERTY_HINT_RANGE, "0,1000,0.1"), "set_reflex_fps_limit", "get_reflex_fps_limit");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "overlay_visible"), "set_overlay_visible", "is_overlay_visible");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "dlss_enabled"), "set_dlss_enabled", "is_dlss_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "dlss_quality", PROPERTY_HINT_ENUM, "Auto,DLAA,Quality,Balanced,Performance,Ultra Performance"),
@@ -169,6 +188,15 @@ void LatencyUpscaling::_bind_methods() {
 	BIND_ENUM_CONSTANT(DLSS_PRESET_M);
 	BIND_ENUM_CONSTANT(FRAME_GENERATION_OFF);
 	BIND_ENUM_CONSTANT(FRAME_GENERATION_ON);
+
+	// Emitted from the main thread (at the end of a main-loop iteration), only when the value changed.
+	// The Reflex and Frame Generation ones are checked a few times per second, the others every frame.
+	ADD_SIGNAL(MethodInfo("reflex_status_changed", PropertyInfo(Variant::STRING, "status")));
+	ADD_SIGNAL(MethodInfo("dlss_status_changed", PropertyInfo(Variant::BOOL, "active"), PropertyInfo(Variant::STRING, "status")));
+	ADD_SIGNAL(MethodInfo("frame_generation_status_changed", PropertyInfo(Variant::BOOL, "active"),
+			PropertyInfo(Variant::STRING, "status")));
+	ADD_SIGNAL(MethodInfo("render_size_changed", PropertyInfo(Variant::VECTOR2I, "render_size"),
+			PropertyInfo(Variant::VECTOR2I, "target_size")));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -229,6 +257,7 @@ void LatencyUpscaling::disconnect_frame_signals() {
 		rs->disconnect("frame_pre_draw", callable_mp(this, &LatencyUpscaling::on_upscaler_pre_draw));
 		upscaler_signal_connected_ = false;
 	}
+	frame_device_.reset();
 }
 
 void LatencyUpscaling::on_upscaler_pre_draw() {
@@ -260,8 +289,18 @@ void LatencyUpscaling::register_export_check() {
 
 void LatencyUpscaling::on_startup() {
 	register_export_check();
+	if (Engine::get_singleton()->has_singleton("RenderingServer")) {
+		// Asked on the main thread: false means Godot renders on its own thread ("Separate" model).
+		separate_render_thread_ = !RenderingServer::get_singleton()->is_on_render_thread();
+	}
+	takeover_callable_ = callable_mp(this, &LatencyUpscaling::run_upscaler_takeovers);
 	configure_upscaler();
 	connect_frame_signals();
+	// What a script reads now is the baseline of the *_changed signals: nothing is emitted for it.
+	signalled_dlss_serial_ = Upscaler::get().status_serial();
+	signalled_reflex_status_ = get_reflex_status();
+	signalled_fg_state_ = frame_generation_status_text(false);
+	signalled_fg_active_ = is_frame_generation_active();
 	if (boot_state().resolved.settings.overlay_enabled) {
 		set_overlay_visible(true);
 	}
@@ -281,29 +320,58 @@ void LatencyUpscaling::on_frame() {
 	if (upscaler.takeover_pending()) {
 		// Behind this iteration's _draw(): the buffers Godot configured for it are taken over
 		// before the next frame renders (research 2.2; see godot/upscaler.h).
-		RenderingServer::get_singleton()->call_on_render_thread(callable_mp(this, &LatencyUpscaling::run_upscaler_takeovers));
+		RenderingServer::get_singleton()->call_on_render_thread(takeover_callable_);
 	}
-	std::shared_ptr<reflex::ReflexDevice> device = active_reflex_device();
-	if (!device) {
+	reflex_frame();
+	// After the sleep and SIMULATION_START: what a script does in a handler is part of the next
+	// frame's simulation, and never delays the sleep.
+	emit_status_changes(false);
+}
+
+void LatencyUpscaling::reflex_frame() {
+	// The device of this frame: fetched once here and used until the next iteration's on_frame().
+	frame_device_ = active_reflex_device();
+	reflex::ReflexDevice *device = frame_device_.get();
+	if (device == nullptr) {
 		return;
 	}
+	reflex::FrameSequencer &sequencer = device->sequencer();
 	if (drawn_frame_id_ != 0) {
-		// Queued behind this iteration's _draw(): right after it on a separate render thread, at
-		// once (after the present) in the default model. frame_post_draw cannot be used: with a
-		// separate render thread it is deferred and may arrive during the next frame's draw.
-		RenderingServer::get_singleton()->call_on_render_thread(
-				callable_mp(this, &LatencyUpscaling::on_render_frame_end).bind(drawn_frame_id_));
+		if (separate_render_thread_) {
+			// Queued behind this iteration's _draw() on the render thread. frame_post_draw cannot be
+			// used: with a separate render thread it is deferred and may arrive during the next
+			// frame's draw.
+			RenderingServer::get_singleton()->call_on_render_thread(
+					callable_mp(this, &LatencyUpscaling::on_render_frame_end).bind(drawn_frame_id_));
+		} else {
+			// The render thread is this thread and the draw (with its present) is over: what
+			// call_on_render_thread would call at once, without the Callable.
+			sequencer.render_end(static_cast<uint64_t>(drawn_frame_id_));
+		}
 		drawn_frame_id_ = 0;
 	}
-	reflex::FrameSequencer &sequencer = device->sequencer();
 	sequencer.close_open_simulation(); // a frame that never drew: close it before sleeping
-	device->sleep();
+	const bool slept = device->sleep();
+	if (fps_interval_us_ != 0) {
+		// The frame-rate limit lives in the Reflex sleep. In a frame where that sleep did not run (a
+		// minimised window presents nothing, the sleep is suspended or disabled, the swapchain has no
+		// latency mode) the main loop would run uncapped, so the rest of the interval is waited here.
+		// Nothing is ever added to a sleep that did run (reflex/frame_limiter.h).
+		const reflex::FallbackLimit limit = reflex::fallback_frame_limit(slept, fps_interval_us_, frame_start_us_, steady_now_us());
+		if (limit.wait_us > 0) {
+			OS::get_singleton()->delay_usec(static_cast<int32_t>(limit.wait_us));
+		}
+		frame_start_us_ = limit.frame_start_us;
+	}
 	sequencer.begin_simulation();
 }
 
 void LatencyUpscaling::on_frame_pre_draw() {
-	std::shared_ptr<reflex::ReflexDevice> device = active_reflex_device();
-	if (!device) {
+	if (!frame_device_) {
+		frame_device_ = active_reflex_device(); // before the first on_frame(), or no device yet
+	}
+	reflex::ReflexDevice *device = frame_device_.get();
+	if (device == nullptr) {
 		return;
 	}
 	reflex::FrameSequencer &sequencer = device->sequencer();
@@ -318,14 +386,20 @@ void LatencyUpscaling::on_frame_pre_draw() {
 	}
 	const uint64_t frame_id = sequencer.end_simulation();
 	if (frame_id != 0) {
-		// Runs immediately in the default thread model; with a separate render thread it runs
-		// right before this frame's _draw(), which was not queued yet.
 		drawn_frame_id_ = static_cast<int64_t>(frame_id);
-		RenderingServer::get_singleton()->call_on_render_thread(
-				callable_mp(this, &LatencyUpscaling::on_render_frame_begin).bind(drawn_frame_id_));
+		if (separate_render_thread_) {
+			// Runs on the render thread right before this frame's _draw(), which was not queued yet.
+			RenderingServer::get_singleton()->call_on_render_thread(
+					callable_mp(this, &LatencyUpscaling::on_render_frame_begin).bind(drawn_frame_id_));
+		} else {
+			// The render thread is this thread, and _draw() follows this signal: RENDERSUBMIT_START now.
+			sequencer.render_begin(frame_id);
+		}
 	}
 }
 
+// Render thread, separate thread model only (in the default model the callers above call the
+// sequencer directly).
 void LatencyUpscaling::on_render_frame_begin(int64_t frame_id) {
 	std::shared_ptr<reflex::ReflexDevice> device = active_reflex_device();
 	if (!device) {
@@ -342,6 +416,42 @@ void LatencyUpscaling::on_render_frame_end(int64_t frame_id) {
 	device->sequencer().render_end(static_cast<uint64_t>(frame_id));
 }
 
+// The *_changed signals. The DLSS status and the render size are compared every frame (three
+// integers); the Reflex and Frame Generation status texts every SLOW_STATUS_POLL_FRAMES frames, or
+// at once when `force_slow` (a setter just changed something they depend on).
+void LatencyUpscaling::emit_status_changes(bool force_slow) {
+	const Upscaler &upscaler = Upscaler::get();
+	Vector2i render, target;
+	upscaler.sizes(render, target);
+	const uint64_t serial = upscaler.status_serial();
+	const bool sizes_changed = render != signalled_render_size_ || target != signalled_target_size_;
+	if (serial != signalled_dlss_serial_ || sizes_changed) {
+		signalled_dlss_serial_ = serial;
+		signalled_render_size_ = render;
+		signalled_target_size_ = target;
+		emit_signal("dlss_status_changed", is_dlss_active(), get_dlss_status());
+		if (sizes_changed) {
+			emit_signal("render_size_changed", render, target);
+		}
+	}
+	if (!force_slow && --slow_poll_countdown_ > 0) {
+		return;
+	}
+	slow_poll_countdown_ = SLOW_STATUS_POLL_FRAMES;
+	const String reflex_status = get_reflex_status();
+	if (reflex_status != signalled_reflex_status_) {
+		signalled_reflex_status_ = reflex_status;
+		emit_signal("reflex_status_changed", reflex_status);
+	}
+	const bool fg_active = is_frame_generation_active();
+	const String fg_state = frame_generation_status_text(false);
+	if (fg_active != signalled_fg_active_ || fg_state != signalled_fg_state_) {
+		signalled_fg_active_ = fg_active;
+		signalled_fg_state_ = fg_state;
+		emit_signal("frame_generation_status_changed", fg_active, get_frame_generation_status());
+	}
+}
+
 // ---------------------------------------------------------------------------------------------
 // API
 // ---------------------------------------------------------------------------------------------
@@ -355,20 +465,31 @@ void LatencyUpscaling::configure_upscaler() {
 	const Settings &s = boot.resolved.settings;
 	UpscaleBackend backend = UpscaleBackend::None;
 	std::string reason;
+	// The upscaler takes over the FSR2 slot of Godot's render buffers, which only the Forward+ renderer
+	// has: in the Mobile renderer Godot falls back to bilinear scaling (renderer_viewport.cpp) and
+	// nothing would ever be upscaled.
+	RenderingServer *rs = RenderingServer::get_singleton();
+	const String method = rs != nullptr ? rs->get_current_rendering_method() : String();
+	const bool forward_plus = method == "forward_plus";
 	if (boot.editor) {
 		reason = "not in the editor (games started from it use it)";
 	} else if (!boot.hook_installed) {
 		reason = boot.hook_reason;
+	} else if (method == "mobile") {
+		reason = DLSS_NEEDS_FORWARD_PLUS;
 	} else {
+		// (Headless, Compatibility, D3D12: the DLSS feature's own reason says so.)
 		const dlss::DlssDeviceStatus dlss_status = dlss::DlssFeature::get().status();
-		if (dlss_status.available) {
+		if (dlss_status.available && forward_plus) {
 			backend = UpscaleBackend::Dlss;
+		} else if (dlss_status.available) {
+			reason = DLSS_NEEDS_FORWARD_PLUS;
 		} else {
-			reason = dlss_status.reason;
+			reason = dlss_status.reason.empty() ? std::string("DLSS is not available in this run") : dlss_status.reason;
 		}
 	}
 #ifdef DEBUG_ENABLED
-	if ((boot.test_upscaler == "reference" || boot.test_upscaler == "native") && !boot.editor) {
+	if ((boot.test_upscaler == "reference" || boot.test_upscaler == "native") && !boot.editor && forward_plus) {
 		backend = UpscaleBackend::Reference; // test backend (tests/upscaler_tests.gd)
 		reason.clear();
 	}
@@ -389,6 +510,7 @@ void LatencyUpscaling::release_upscaler() {
 }
 
 void LatencyUpscaling::on_shutdown() {
+	frame_device_.reset();
 	Upscaler::get().shutdown();
 	if (Engine::get_singleton()->has_singleton("RenderingServer")) {
 		RenderingServer *rs = RenderingServer::get_singleton();
@@ -410,15 +532,45 @@ String LatencyUpscaling::get_dlss_status() const {
 	if (u.backend() == UpscaleBackend::None) {
 		return String::utf8(("unavailable: " + u.reason()).c_str());
 	}
-	if (!u.is_active()) {
+	// "active" only while frames are really being upscaled; otherwise the reason (never empty): no 3D
+	// camera in the main viewport, starting, disabled, Auto below 1920x1080, a failure.
+	Vector2i render, target;
+	if (!u.sizes(render, target)) {
 		return String::utf8(("off: " + u.reason()).c_str());
 	}
-	const Dictionary st = u.status();
-	const Vector2i render = st["render_size"];
-	const Vector2i target = st["target_size"];
-	return vformat("active (%s%s, %dx%d -> %dx%d)", st["resolved_quality"],
+	return vformat("active (%s%s, %dx%d -> %dx%d)", upscale::quality_name(u.resolved_quality()),
 			u.backend() == UpscaleBackend::Dlss ? String() : String(", ") + upscale_backend_name(u.backend()) + " backend",
 			render.x, render.y, target.x, target.y);
+}
+
+Vector2i LatencyUpscaling::get_render_size() const {
+	Vector2i render, target;
+	Upscaler::get().sizes(render, target);
+	return render;
+}
+
+Vector2i LatencyUpscaling::get_target_size() const {
+	Vector2i render, target;
+	Upscaler::get().sizes(render, target);
+	return target;
+}
+
+double LatencyUpscaling::get_render_scale() const {
+	Vector2i render, target;
+	if (!Upscaler::get().sizes(render, target) || target.x <= 0) {
+		return 1.0;
+	}
+	return static_cast<double>(render.x) / static_cast<double>(target.x);
+}
+
+Vector2i LatencyUpscaling::get_dlss_render_size(DlssQuality quality, const Vector2i &target_size) const {
+	ERR_FAIL_COND_V_MSG(quality < DLSS_QUALITY_AUTO || quality > DLSS_QUALITY_ULTRA_PERFORMANCE, Vector2i(),
+			"DLSS quality must be one of the DLSS_QUALITY_* constants.");
+	ERR_FAIL_COND_V_MSG(target_size.x <= 0 || target_size.y <= 0, Vector2i(), "The target size must be positive.");
+	const upscale::Size render = upscale::render_size_for(
+			upscale::Size{ static_cast<uint32_t>(target_size.x), static_cast<uint32_t>(target_size.y) },
+			static_cast<upscale::Quality>(quality));
+	return Vector2i(static_cast<int>(render.width), static_cast<int>(render.height));
 }
 
 void LatencyUpscaling::set_dlss_enabled(bool enabled) {
@@ -453,12 +605,13 @@ void LatencyUpscaling::reset_dlss_history() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Frame Generation (Phase 3, present-only / Option A). dlss::FgFeature reports the hardware
-// capability; Frame Generation is driven only on a GeForce RTX 40 series+ with the NVIDIA runtime,
-// when frame_generation is On, a DLSS Super Resolution / DLAA upscaler is active (Frame Generation
-// rides on its compositor + tagging path), and VSync is off. The request is pushed to the DLSS
-// backend (Streamline), which drives it on its viewport; nothing of this runs with Frame Generation
-// off (the default). UI ghosts on generated frames until the HUD-less milestone (docs/PHASE3_FG.md).
+// Frame Generation (Phase 3). dlss::FgFeature reports the hardware capability and whether this run
+// prepared it at startup; Frame Generation is driven only on a GeForce RTX 40 series+ with the NVIDIA
+// runtime, when frame_generation is On, DLSS Super Resolution / DLAA is really upscaling frames (Frame
+// Generation rides on its compositor + tagging path), VSync is off and Godot renders on the main
+// thread. The request is pushed to the DLSS backend (Streamline), which drives it on its viewport;
+// nothing of this runs with Frame Generation off (the default). Without the game's HUD-less and UI
+// images the UI ghosts on generated frames (docs/PHASE3_FG.md).
 // ---------------------------------------------------------------------------------------------
 
 bool LatencyUpscaling::is_frame_generation_supported() const {
@@ -485,13 +638,22 @@ bool LatencyUpscaling::is_frame_generation_recomposing() const {
 }
 
 String LatencyUpscaling::get_frame_generation_status() const {
+	return frame_generation_status_text(true);
+}
+
+String LatencyUpscaling::frame_generation_status_text(bool with_counters) const {
 	const dlss::FgStatus s = dlss::FgFeature::get().status();
+	const bool mode_on = fg_mode_ == FRAME_GENERATION_ON;
 	const bool sr_active = Upscaler::get().backend() == UpscaleBackend::Dlss && Upscaler::get().is_active();
-	switch (dlss::fg_availability(s.supported, fg_mode_ == FRAME_GENERATION_ON, sr_active, frame_generation_vsync_on())) {
+	const bool vsync_on = s.available && mode_on && frame_generation_vsync_on(); // only asked when it can matter
+	switch (dlss::fg_availability(s.available, mode_on, sr_active, vsync_on, separate_render_thread_)) {
 		case dlss::FgAvailability::Unavailable:
-			return String("unavailable: ") + String::utf8(s.reason.c_str());
+			return String("unavailable: ") +
+					(s.reason.empty() ? String("Frame Generation is not available in this run") : String::utf8(s.reason.c_str()));
 		case dlss::FgAvailability::Off:
 			return "off: Frame Generation is off (set frame_generation to On)";
+		case dlss::FgAvailability::NeedsDefaultThreadModel:
+			return "unavailable: Frame Generation needs the default render thread model";
 		case dlss::FgAvailability::NeedsUpscaler:
 			return "off: needs a DLSS or DLAA upscaler (Frame Generation runs on the Super Resolution path)";
 		case dlss::FgAvailability::NeedsVSyncOff:
@@ -504,7 +666,8 @@ String LatencyUpscaling::get_frame_generation_status() const {
 				// "present-only" (the UI ghosts on generated frames because no clean layers engaged).
 				return vformat("active (%dx, %dx%d -> %d presented, %s)", static_cast<int>(rt.num_frames_to_generate) + 1,
 						static_cast<int>(rt.render_width), static_cast<int>(rt.render_height),
-						static_cast<int>(rt.num_frames_presented), rt.recomposition_engaged ? "UI recomposed" : "present-only");
+						with_counters ? static_cast<int>(rt.num_frames_presented) : 0,
+						rt.recomposition_engaged ? "UI recomposed" : "present-only");
 			}
 			if (have && !rt.status.empty()) {
 				return String("off: ") + String::utf8(rt.status.c_str());
@@ -522,16 +685,31 @@ void LatencyUpscaling::update_frame_generation_request() {
 		return; // the common case (Frame Generation off, nothing driven): no per-frame work at all
 	}
 	const dlss::FgStatus s = dlss::FgFeature::get().status();
+	const bool mode_on = fg_mode_ == FRAME_GENERATION_ON;
+	// "DLSS is upscaling frames right now", not "DLSS is enabled": in a menu without a 3D camera no
+	// evaluation runs, and NVIDIA requires Frame Generation off there.
 	const bool sr_active = Upscaler::get().backend() == UpscaleBackend::Dlss && Upscaler::get().is_active();
-	const bool on = dlss::fg_availability(s.supported, fg_mode_ == FRAME_GENERATION_ON, sr_active,
-							frame_generation_vsync_on()) == dlss::FgAvailability::Driving;
+	const bool vsync_on = s.available && mode_on && frame_generation_vsync_on();
+	const bool on = dlss::fg_availability(s.available, mode_on, sr_active, vsync_on, separate_render_thread_) ==
+			dlss::FgAvailability::Driving;
 	const uint32_t max_frames = s.max_multiplier > 1 ? static_cast<uint32_t>(s.max_multiplier) - 1 : 0;
 	const uint32_t num_frames = dlss::fg_num_frames_to_generate(mfg_multiplier_, max_frames);
 	if (on != fg_request_on_ || num_frames != fg_request_frames_) {
+		const bool lowered = fg_request_on_ && !on;
 		fg_request_on_ = on;
 		fg_request_frames_ = num_frames;
 		Upscaler::get().set_frame_generation(on, num_frames);
+		if (lowered) {
+			// Frame Generation's options only reach Streamline from inside the DLSS evaluation. When the
+			// request is lowered because that evaluation stopped, nothing would switch it off: send the
+			// "off" once on the render thread (a no-op if an evaluation got there first).
+			RenderingServer::get_singleton()->call_on_render_thread(callable_mp(this, &LatencyUpscaling::flush_frame_generation_off));
+		}
 	}
+}
+
+void LatencyUpscaling::flush_frame_generation_off() {
+	Upscaler::get().flush_frame_generation_off();
 }
 
 void LatencyUpscaling::set_frame_generation_mode(FrameGenerationMode mode) {
@@ -539,6 +717,7 @@ void LatencyUpscaling::set_frame_generation_mode(FrameGenerationMode mode) {
 			"Frame Generation mode must be FRAME_GENERATION_OFF or FRAME_GENERATION_ON.");
 	fg_mode_ = mode;
 	update_frame_generation_request();
+	slow_poll_countdown_ = 0; // frame_generation_status_changed at the end of this iteration
 }
 
 LatencyUpscaling::FrameGenerationMode LatencyUpscaling::get_frame_generation_mode() const {
@@ -549,6 +728,7 @@ void LatencyUpscaling::set_mfg_multiplier(int multiplier) {
 	ERR_FAIL_COND_MSG(!is_valid_mfg_multiplier(multiplier), "Multi Frame Generation multiplier must be 0 (Auto), 2, 3 or 4.");
 	mfg_multiplier_ = multiplier;
 	update_frame_generation_request();
+	slow_poll_countdown_ = 0;
 }
 
 int LatencyUpscaling::get_mfg_multiplier() const {
@@ -600,7 +780,8 @@ String LatencyUpscaling::get_version() const {
 void LatencyUpscaling::apply_sleep_mode() {
 	reflex::SleepMode mode;
 	mode.mode = static_cast<lu::ReflexMode>(mode_);
-	mode.minimum_interval_us = fps_limit_to_interval_us(fps_limit_);
+	fps_interval_us_ = fps_limit_to_interval_us(fps_limit_);
+	mode.minimum_interval_us = fps_interval_us_;
 	reflex::ReflexFeature::get().set_sleep_mode(mode);
 }
 
@@ -615,9 +796,18 @@ LatencyUpscaling::ReflexMode LatencyUpscaling::get_reflex_mode() const {
 }
 
 void LatencyUpscaling::set_reflex_fps_limit(double fps) {
-	ERR_FAIL_COND_MSG(!is_valid_fps_limit(fps), vformat("Reflex frame-rate limit must be 0 (none) or between %d and %d.",
-														 static_cast<int>(MIN_FPS_LIMIT), static_cast<int>(MAX_FPS_LIMIT)));
-	fps_limit_ = fps;
+	// The property offers the range from 0: a value between 0 and the minimum means "as low as it
+	// goes" and is raised to it; anything else outside the range is an error.
+	bool raised = false;
+	const double limit = raise_fps_limit_to_minimum(fps, &raised);
+	ERR_FAIL_COND_MSG(!is_valid_fps_limit(limit), vformat("Reflex frame-rate limit must be 0 (none) or between %d and %d.",
+														   static_cast<int>(MIN_FPS_LIMIT), static_cast<int>(MAX_FPS_LIMIT)));
+	if (raised) {
+		WARN_PRINT_ONCE(vformat("LatencyUpscaling.reflex_fps_limit: values between 0 and %d are raised to %d, the lowest frame-rate limit.",
+				static_cast<int>(MIN_FPS_LIMIT), static_cast<int>(MIN_FPS_LIMIT)));
+	}
+	fps_limit_ = limit;
+	frame_start_us_ = 0; // the fallback limiter starts afresh with the new interval
 	apply_sleep_mode();
 }
 
@@ -676,7 +866,8 @@ Dictionary LatencyUpscaling::get_status() const {
 	} else if (!layer.loader_problem.empty()) {
 		hook_reason = String::utf8(layer.loader_problem.c_str());
 	} else if (layer.devices_created == 0) {
-		hook_reason = "no Vulkan device has been created";
+		// The layer's own note says why it saw no presenting device, when it knows.
+		hook_reason = layer.device_note.empty() ? String("no Vulkan device has been created") : String::utf8(layer.device_note.c_str());
 	}
 	Dictionary hook;
 	hook["installed"] = boot.hook_installed;
@@ -716,6 +907,10 @@ Dictionary LatencyUpscaling::get_status() const {
 		const reflex::DeviceState st = device->state();
 		reflex_info["sleep_enabled"] = st.sleep_enabled;
 		reflex_info["sleep_mode_error"] = String::utf8(st.sleep_mode_error.c_str());
+		// The mode the device was asked for, and whether Off is applied as On because Frame Generation
+		// requires Reflex (Streamline backend only).
+		reflex_info["requested_mode"] = static_cast<int>(st.requested_mode);
+		reflex_info["mode_raised_for_frame_generation"] = st.mode_raised_for_frame_generation;
 		Dictionary counters;
 		for (size_t i = 0; i < reflex::MARKER_COUNT; ++i) {
 			counters[reflex::marker_name(static_cast<reflex::Marker>(i))] = static_cast<int64_t>(st.counters.markers[i]);
@@ -786,11 +981,21 @@ Dictionary LatencyUpscaling::get_status() const {
 	dlss["project_id"] = String::utf8(boot.dlss_project_id.c_str());
 	dlss["project_id_source"] = String::utf8(boot.dlss_project_id_source.c_str());
 	upscaling["dlss"] = dlss;
-	// Frame Generation (Phase 3; guarded off, so supported/active are false on every GPU in this
-	// version). mode / multiplier are the live settings; max_multiplier is the hardware's ceiling.
+	// Frame Generation (Phase 3). supported: the hardware could run it; permitted / available: this
+	// run prepared it at startup (the settings, the NVIDIA runtime's files, DLSS, Forward+), with the
+	// reason when not; mode / multiplier are the live settings; max_multiplier is the hardware's
+	// ceiling; gpu_architecture and driver_version are what the startup probe classified.
 	Dictionary fg;
 	const dlss::FgStatus fg_status = dlss::FgFeature::get().status();
+	const dlss::FgCaps fg_caps = dlss::FgFeature::get().caps();
 	fg["supported"] = fg_status.supported;
+	fg["permitted"] = boot.fg_permitted;
+	fg["available"] = fg_status.available;
+	fg["reason"] = String::utf8(boot.fg_reason.c_str());
+	fg["gpu_architecture"] = dlss::nv_architecture_name(fg_caps.architecture);
+	fg["driver_version"] = fg_caps.probed && fg_caps.vendor_id == 0x10DE ?
+			vformat("%d.%02d", static_cast<int>(fg_caps.driver_major), static_cast<int>(fg_caps.driver_minor)) :
+			String();
 	fg["active"] = is_frame_generation_active();
 	fg["mode"] = static_cast<int>(fg_mode_);
 	fg["multiplier"] = mfg_multiplier_;
@@ -836,15 +1041,28 @@ Dictionary LatencyUpscaling::get_latency_stats() const {
 	d["gpu_render_ms"] = stats.gpu_render_ms;
 	d["frame_interval_ms"] = stats.frame_interval_ms;
 	d["gpu_frame_interval_ms"] = stats.gpu_frame_interval_ms;
+	d["frame_interval_pairs"] = stats.frame_interval_pairs; // consecutive-ID report pairs the two intervals average
+	// The headline number's distribution over the same frames as its mean, and the interval between
+	// the present call returning and the GPU starting the frame (reflex/latency_stats.h).
+	d["sim_start_to_gpu_end_median_ms"] = stats.sim_start_to_gpu_end_median_ms;
+	d["sim_start_to_gpu_end_p95_ms"] = stats.sim_start_to_gpu_end_p95_ms;
+	d["sim_start_to_gpu_end_max_ms"] = stats.sim_start_to_gpu_end_max_ms;
+	d["present_end_to_gpu_start_ms"] = stats.present_end_to_gpu_start_ms;
 	d["mode"] = static_cast<int>(mode_);
 	d["fps_limit"] = fps_limit_;
 	if (device) {
 		const reflex::DeviceState st = device->state();
 		d["reflex_sleep_ms"] = st.counters.average_sleep_ms;
 		d["reflex_sleep_enabled"] = st.sleep_enabled;
+		d["sleeps"] = static_cast<int64_t>(st.counters.sleeps);
+		d["sleeps_skipped"] = static_cast<int64_t>(st.counters.sleeps_skipped);
+		d["sleep_timeouts"] = static_cast<int64_t>(st.counters.sleep_timeouts);
 	} else {
 		d["reflex_sleep_ms"] = 0.0;
 		d["reflex_sleep_enabled"] = false;
+		d["sleeps"] = 0;
+		d["sleeps_skipped"] = 0;
+		d["sleep_timeouts"] = 0;
 	}
 	return d;
 }
@@ -898,7 +1116,7 @@ void LatencyUpscaling::register_project_settings() {
 		{ keys::ENABLED, defaults.enabled, PROPERTY_HINT_NONE, "", true },
 		{ keys::ENABLE_IN_EDITOR, defaults.enable_in_editor, PROPERTY_HINT_NONE, "", true },
 		{ keys::REFLEX_MODE, static_cast<int>(defaults.reflex_mode), PROPERTY_HINT_ENUM, "Off,On,On + Boost", false },
-		{ keys::REFLEX_FPS_LIMIT, defaults.reflex_fps_limit, PROPERTY_HINT_RANGE, "0,1000,1", false },
+		{ keys::REFLEX_FPS_LIMIT, defaults.reflex_fps_limit, PROPERTY_HINT_RANGE, "0,1000,0.1", false },
 		{ keys::REFLEX_FLASH_INDICATOR, defaults.reflex_flash_indicator, PROPERTY_HINT_NONE, "", false },
 		{ keys::OVERLAY_ENABLED, defaults.overlay_enabled, PROPERTY_HINT_NONE, "", false },
 		{ keys::DLSS_ENABLED, defaults.dlss_enabled, PROPERTY_HINT_NONE, "", false },
@@ -907,8 +1125,9 @@ void LatencyUpscaling::register_project_settings() {
 		{ keys::DLSS_PRESET, static_cast<int>(defaults.dlss_preset), PROPERTY_HINT_ENUM, "Default,J,K,L,M", false },
 		{ keys::DLSS_CUT_ANGLE, defaults.dlss_cut_angle_degrees, PROPERTY_HINT_RANGE, "0,180,0.1,degrees", false },
 		{ keys::DLSS_CUT_DISTANCE, defaults.dlss_cut_distance, PROPERTY_HINT_RANGE, "0,1000,0.01,or_greater,suffix:m", false },
-		// Frame Generation (Phase 3, guarded off). fg/enabled is a permit-at-startup flag like a later
-		// milestone's runtime load, so it needs a restart; the mode and multiplier are run-time values.
+		// Frame Generation (Phase 3). fg/enabled permits it at startup (the NVIDIA runtime's Frame
+		// Generation plugins are only loaded then), so it needs a restart; the mode and multiplier are
+		// run-time values, but the mode must not be Off at startup either (core/settings.h fg_permitted).
 		{ keys::FG_ENABLED, defaults.fg_enabled, PROPERTY_HINT_NONE, "", true },
 		{ keys::FG_MODE, static_cast<int>(defaults.fg_mode), PROPERTY_HINT_ENUM, "Off,On", false },
 		{ keys::FG_MULTIPLIER, defaults.fg_multiplier, PROPERTY_HINT_ENUM, "Auto:0,2x:2,3x:3,4x:4", false },

@@ -49,6 +49,19 @@ Size render_size(Size output, Quality mode) {
 	return out;
 }
 
+Size render_size_for(Size output, Quality mode) {
+	if (mode == Quality::Auto && !resolve_auto(output, mode)) {
+		return output;
+	}
+	return render_size(output, mode);
+}
+
+Size decision_target_size(Size root, Size sampled_target, Size root_at_sample) {
+	const bool sampled = sampled_target.width > 0 && sampled_target.height > 0;
+	const bool root_unchanged = root.width == root_at_sample.width && root.height == root_at_sample.height;
+	return sampled && root_unchanged ? sampled_target : root;
+}
+
 const char *quality_name(Quality mode) {
 	switch (mode) {
 		case Quality::Auto:

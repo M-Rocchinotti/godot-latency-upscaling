@@ -10,8 +10,8 @@ extends EditorPlugin
 ## - the NVIDIA runtime for DLSS: when the plugin is enabled and DLSS is on but the runtime is
 ##   missing, a dialog shows NVIDIA's licences and downloads the runtime only after the developer
 ##   accepted them (also under Project > Tools > "Latency & Upscaling: Get the NVIDIA DLSS Runtime").
-##   It is offered when the plugin gets enabled and once per editor session when the editor starts
-##   (a teammate who cloned a project with the plugin already enabled), never in headless runs;
+##   It is offered when the plugin gets enabled and, once per project on a machine, when the editor
+##   starts (a teammate who cloned a project with the plugin already enabled), never in headless runs;
 ##   Windows exports then carry it in nvidia/ beside the game (nvidia_runtime_export.gd).
 
 const EXTENSION_PATH := "res://addons/latency_upscaling/latency_upscaling.gdextension"
@@ -23,6 +23,10 @@ const DLSS_ENABLED_SETTING := "latency_upscaling/dlss/enabled"
 ## Engine meta set once the runtime dialog was offered in this editor process: it outlives the
 ## plugin being disabled and enabled again, so the offer is made once per session.
 const OFFERED_META := "latency_upscaling_runtime_offered"
+## Per-project editor metadata (kept outside the project, per machine): the dialog was offered at
+## an editor start once, so later starts stay quiet; Project > Tools still opens it.
+const OFFERED_SECTION := "latency_upscaling"
+const OFFERED_KEY := "runtime_offered"
 const Runtime := preload("res://addons/latency_upscaling/nvidia_runtime.gd")
 const RuntimeDialog := preload("res://addons/latency_upscaling/nvidia_runtime_dialog.gd")
 const RuntimeExport := preload("res://addons/latency_upscaling/nvidia_runtime_export.gd")
@@ -58,19 +62,25 @@ func _exit_tree() -> void:
 # The developer enabled the plugin (Project Settings > Plugins): the first-enable moment to offer
 # the NVIDIA runtime, when DLSS is on and the runtime is not installed yet.
 func _enable_plugin() -> void:
-	_offer_runtime_once.call_deferred()
+	_offer_runtime_once.call_deferred(true)
 
 
-# Shows the runtime dialog unasked, at most once per editor session, when the project would use
-# DLSS and the runtime is missing. Never in headless runs (exports, imports and tests from the
-# command line): nobody is there to answer.
-func _offer_runtime_once() -> void:
+# Shows the runtime dialog unasked when the project would use DLSS and the runtime is missing: at
+# most once per editor session, and at editor start (`on_enable` false) only once per project on
+# this machine, so a developer who does not want the runtime (no RTX GPU) is not asked at every
+# start. Never in headless runs (exports, imports and tests from the command line): nobody is
+# there to answer.
+func _offer_runtime_once(on_enable := false) -> void:
 	if Engine.has_meta(OFFERED_META) or DisplayServer.get_name() == "headless" or _is_export_run():
 		return
 	if not ProjectSettings.get_setting(ENABLED_SETTING, true) or not ProjectSettings.get_setting(DLSS_ENABLED_SETTING, true) \
 			or Runtime.is_installed():
 		return
+	var editor_settings := EditorInterface.get_editor_settings()
+	if not on_enable and editor_settings.get_project_metadata(OFFERED_SECTION, OFFERED_KEY, false):
+		return
 	Engine.set_meta(OFFERED_META, true)
+	editor_settings.set_project_metadata(OFFERED_SECTION, OFFERED_KEY, true)
 	_show_runtime_dialog()
 
 

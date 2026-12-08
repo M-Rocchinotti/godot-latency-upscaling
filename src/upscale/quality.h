@@ -40,6 +40,18 @@ float render_scale(Quality mode);
 // own internal size from render_scale(); this is the value NGX's defaults correspond to.
 Size render_size(Size output, Quality mode);
 
+// Render size for an output size and any mode, Auto included: Auto is resolved for that output
+// size first, and where it means "DLSS off" (below 1920x1080) the output size itself is returned.
+// This is NVIDIA's ratio table; the DLSS runtime may pick a size that differs by a pixel or two.
+Size render_size_for(Size output, Quality mode);
+
+// The output size the upscaler decides with (which mode "Auto" stands for, the render scale). The
+// render buffers' own target size is the truth, but it is only sampled while a frame is upscaled, so
+// it is stale as soon as the window changes: `sampled_target` (0x0: never sampled) counts only
+// while the root viewport still has the size it had when the sample was taken (`root_at_sample`);
+// otherwise the root viewport's current size decides.
+Size decision_target_size(Size root, Size sampled_target, Size root_at_sample);
+
 const char *quality_name(Quality mode); // "Auto", "DLAA", "Quality", ...
 const char *preset_name(Preset preset); // "Default", "J", ...
 

@@ -97,6 +97,9 @@ public:
 	// when the backend is not DLSS.
 	void set_frame_generation(bool on, uint32_t num_frames_to_generate);
 	bool frame_generation_runtime(dlss::UpscalerProvider::FrameGenerationRuntime &out) const;
+	// Render thread: has the backend switch Frame Generation off now when the request was lowered
+	// and no evaluation follows that would do it (dlss::fg_off_needed).
+	void flush_frame_generation_off();
 	// Phase 3 Frame Generation HUD-less recomposition (milestone H6): the game's HUD-less source (the
 	// root 3D viewport, post-tonemap) and UI layer (a transparent HUD SubViewport), as RenderingServer
 	// texture RIDs. An empty RID clears it. They only take effect while DLSS Frame Generation drives;
@@ -104,8 +107,17 @@ public:
 	void set_hudless_source(const godot::RID &texture);
 	void set_ui_layer(const godot::RID &texture);
 	UpscaleBackend backend() const { return backend_; }
-	bool is_active() const; // upscaling the main viewport right now
-	std::string reason() const; // why it is not active ("" when active)
+	// Upscaling the main viewport right now: the viewport is taken over AND the render thread upscaled
+	// a frame within the last few iterations. False in a menu without a 3D camera, before the first
+	// takeover, with a minimised window.
+	bool is_active() const;
+	std::string reason() const; // why it is not active ("" when active, never "" otherwise)
+	upscale::Quality resolved_quality() const { return resolved_quality_; } // what Auto stands for now
+	// The last upscaled frame's sizes; false (and 0x0) while not active. Cheap: no lock, no engine call.
+	bool sizes(godot::Vector2i &render, godot::Vector2i &target) const;
+	// Changes whenever is_active(), reason() or resolved_quality() changed (main thread): lets the
+	// singleton notice a status change with one comparison per frame.
+	uint64_t status_serial() const { return status_serial_; }
 	godot::Dictionary status() const;
 
 	// Render thread.
@@ -159,6 +171,10 @@ private:
 		// Generation drives. RID is a trivially copyable handle, so the snapshot copy is cheap.
 		godot::RID hudless_source;
 		godot::RID ui_layer;
+		// +1 whenever the game sets the RID (again): a RID that did not resolve is not resolved again
+		// until then (a freed RID would make the engine report an error every frame).
+		uint64_t hudless_serial = 0;
+		uint64_t ui_serial = 0;
 	};
 	struct ViewState { // render thread only
 		godot::RID history[2];
@@ -212,7 +228,15 @@ private:
 			ViewState &view, const Snapshot &snap, float jitter_x, float jitter_y);
 	CameraFrame camera_frame(godot::RenderSceneBuffersRD *rb, godot::RenderSceneData *scene, const ViewState &view,
 			float jitter_x, float jitter_y);
-	void track_camera(godot::Window *root); // main thread: our effect on the current camera
+	// Main thread: our effect on the current camera; false when the main viewport has no 3D camera.
+	// `verify_effects`: look for the effect in the camera's compositor even when that is still the
+	// one this class installed (once per iteration; frame_pre_draw only compares the reference).
+	bool track_camera(godot::Window *root, bool verify_effects);
+	void update_state(godot::Window *root); // main thread: update() without the status bookkeeping
+	void adopt_user_scaling(godot::Window *root); // main thread: a scaling mode / scale the game set meanwhile
+	bool cached_optimal_size(upscale::Size target, upscale::Quality mode, dlss::ImageSize &out); // main thread
+	const std::string &reason_ref() const;
+	void fail(const std::string &error); // render thread: a permanent failure, the viewport is given back
 	bool ensure_velocity_probe(); // render thread, debug
 	void dispatch_reference(godot::RenderSceneBuffersRD *rb, godot::RenderSceneData *scene, ViewState &view);
 	void track_jitter(godot::RenderSceneData *scene, ViewState &view, int render_width, int target_width,
@@ -231,11 +255,33 @@ private:
 	upscale::Quality resolved_quality_ = upscale::Quality::Quality;
 	std::string inactive_reason_;
 	bool applied_ = false; // the root viewport and a camera are modified
-	int saved_scaling_mode_ = 0;
+	int saved_scaling_mode_ = 0; // the project's own values, restored on give-back
 	float saved_scaling_scale_ = 1.0f;
+	int written_scaling_mode_ = 0; // what this class last wrote: anything else on the node is the game's
+	float written_scaling_scale_ = 1.0f;
+	uint64_t render_target_id_ = 0; // the root viewport's render target, fetched once per takeover
 	uint64_t camera_id_ = 0; // camera we injected into
 	godot::Ref<godot::Compositor> camera_original_compositor_;
+	godot::Ref<godot::Compositor> merged_compositor_; // the compositor installed on that camera
 	godot::Ref<LatencyUpscalingEffect> effect_;
+	// What the render thread did lately, as update() saw it.
+	uint64_t seen_upscaled_ = 0; // upscaled_frames_ at the last update()
+	int idle_updates_ = 0; // update() calls in a row without a newly upscaled frame
+	bool upscaled_since_apply_ = false;
+	bool upscaling_ = false; // a frame was upscaled within the last IDLE_UPDATES iterations
+	std::string idle_reason_; // why not, while the viewport is taken over ("" while upscaling_)
+	upscale::Size sampled_target_; // the render buffers' target size of the last upscaled frame ...
+	upscale::Size root_at_sample_; // ... and the root viewport's size when update() saw it
+	bool failure_reported_ = false;
+	// slDLSSGetOptimalSettings is asked once per (target size, mode), not every frame.
+	bool optimal_valid_ = false;
+	upscale::Size optimal_target_;
+	upscale::Quality optimal_mode_ = upscale::Quality::Quality;
+	dlss::ImageSize optimal_size_;
+	uint64_t status_serial_ = 0;
+	bool last_active_ = false;
+	upscale::Quality last_quality_ = upscale::Quality::Quality;
+	std::string last_reason_;
 
 	mutable std::mutex snapshot_mutex_;
 	Snapshot snapshot_;
@@ -253,6 +299,19 @@ private:
 	std::map<uint64_t, ViewState> views_; // by render-target RID id
 	std::map<uint64_t, godot::Ref<godot::RenderSceneBuffersRD>> pending_; // to take over
 	std::atomic<bool> takeover_pending_{ false };
+	// Published by the render thread for update(): the count of upscaled frames and the last one's
+	// sizes (width << 32 | height), and a permanent failure (its text is failure_, under stats_mutex_).
+	std::atomic<uint64_t> upscaled_frames_{ 0 };
+	std::atomic<uint64_t> render_size_packed_{ 0 };
+	std::atomic<uint64_t> target_size_packed_{ 0 };
+	std::atomic<bool> failed_{ false };
+	std::string failure_;
+	int missing_buffer_frames_ = 0; // frames in a row whose render buffers lacked an input
+	// The Frame Generation request (main thread writes): the game's HUD-less / UI images are only
+	// resolved while it is on.
+	std::atomic<bool> fg_request_on_{ false };
+	uint64_t failed_hudless_serial_ = 0; // Snapshot::hudless_serial of a RID that did not resolve
+	uint64_t failed_ui_serial_ = 0;
 	std::atomic<bool> reset_requested_{ false };
 	std::atomic<int> reset_phase_{ -1 };
 	std::atomic<int> requested_reason_{ 0 };
