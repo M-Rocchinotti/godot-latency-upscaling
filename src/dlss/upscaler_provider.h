@@ -133,6 +133,11 @@ public:
 		(void)out;
 		return false;
 	}
+	// Render thread, queued by the controller right after it lowered the request: switch Frame
+	// Generation off now if it is still on in the runtime (dlss::fg_off_needed). The options are
+	// otherwise only sent from inside evaluate(), which does not run in a menu without a 3D camera.
+	// Never called while Frame Generation was never requested on.
+	virtual void flush_frame_generation_off() {}
 };
 
 } // namespace lu::dlss

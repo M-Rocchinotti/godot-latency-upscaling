@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 namespace lu::vk {
 namespace {
@@ -122,7 +123,9 @@ void MarkerInterceptor::bind_descriptor_sets(VkCommandBuffer command_buffer, VkP
 void MarkerInterceptor::push_constants(VkCommandBuffer command_buffer, VkPipelineLayout layout, VkShaderStageFlags stages,
 		uint32_t offset, uint32_t size, const void *values) {
 	next_.push_constants(command_buffer, layout, stages, offset, size, values);
-	if (tracked_count_.load(std::memory_order_acquire) == 0) {
+	// Only compute state is handed to a recorder and bound again (restore()): a push without the
+	// compute stage, i.e. every push of Godot's draw lists, returns before the lock.
+	if ((stages & VK_SHADER_STAGE_COMPUTE_BIT) == 0 || tracked_count_.load(std::memory_order_acquire) == 0) {
 		return;
 	}
 	std::lock_guard<std::mutex> lock(mutex_);
@@ -150,12 +153,24 @@ void MarkerInterceptor::dispatch(VkCommandBuffer command_buffer, uint32_t x, uin
 		next_.dispatch(command_buffer, x, y, z);
 		return;
 	}
+	// The recorder runs without the lock, on the entry's state moved out of the map (no deep copy per
+	// marker dispatch). The command buffer is recorded by this thread only (Vulkan's external
+	// synchronisation), and neither the recorder nor restore() goes through the hooks, so until the
+	// state is moved back the entry can only disappear (remove_marker on another thread), not change.
 	Tracked state;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		const auto it = tracked_.find(command_buffer);
 		if (it != tracked_.end()) {
-			state = it->second; // copied: the recorder runs without the lock
+			state.marker = it->second.marker;
+			state.recorder = it->second.recorder;
+			state.overflow = it->second.overflow;
+			if (!state.overflow) {
+				state.set_binds = std::move(it->second.set_binds);
+				state.push_calls = std::move(it->second.push_calls);
+				it->second.set_binds.clear();
+				it->second.push_calls.clear();
+			}
 		}
 	}
 	if (state.recorder == nullptr) {
@@ -194,6 +209,17 @@ void MarkerInterceptor::dispatch(VkCommandBuffer command_buffer, uint32_t x, uin
 	// gave up (Streamline declining an evaluation after binding its own pipeline), and the marker
 	// dispatch that then runs must see exactly what Godot bound for it.
 	restore(command_buffer, state);
+	{
+		// Back into the map, so a second dispatch in the same compute list is intercepted with the same
+		// state. Not when the entry is gone or was started afresh in the meantime.
+		std::lock_guard<std::mutex> lock(mutex_);
+		const auto it = tracked_.find(command_buffer);
+		if (it != tracked_.end() && it->second.marker == state.marker && it->second.recorder == state.recorder &&
+				!it->second.overflow && it->second.set_binds.empty() && it->second.push_calls.empty()) {
+			it->second.set_binds = std::move(state.set_binds);
+			it->second.push_calls = std::move(state.push_calls);
+		}
+	}
 	if (!recorded) {
 		declined_.fetch_add(1, std::memory_order_relaxed);
 		next_.dispatch(command_buffer, x, y, z);

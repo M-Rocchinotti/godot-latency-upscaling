@@ -100,7 +100,7 @@ TEST(settings_environment_kill_switch_wins) {
 }
 
 TEST(settings_invalid_values_are_ignored_with_a_warning) {
-	SettingsLayer bad{ "cfg", { { keys::REFLEX_MODE, 3.0 }, { keys::REFLEX_FPS_LIMIT, 5.0 }, { keys::ENABLED, 0.5 },
+	SettingsLayer bad{ "cfg", { { keys::REFLEX_MODE, 3.0 }, { keys::REFLEX_FPS_LIMIT, 1001.0 }, { keys::ENABLED, 0.5 },
 									  { "reflex/unknown", 1.0 } } };
 	const ResolvedSettings r = resolve_settings({ bad });
 	CHECK(r.settings.reflex_mode == ReflexMode::On);
@@ -145,6 +145,43 @@ TEST(settings_fps_limit_conversion) {
 	CHECK(!is_valid_fps_limit(std::nan("")));
 }
 
+TEST(settings_fps_limit_below_the_minimum_is_raised_to_it) {
+	// The property and the project setting offer the range from 0: 1..9 mean "as low as it goes".
+	bool raised = false;
+	CHECK_EQ(raise_fps_limit_to_minimum(5.0, &raised), MIN_FPS_LIMIT);
+	CHECK(raised);
+	CHECK_EQ(raise_fps_limit_to_minimum(0.1, &raised), MIN_FPS_LIMIT);
+	CHECK(raised);
+	CHECK_EQ(raise_fps_limit_to_minimum(9.99, nullptr), MIN_FPS_LIMIT);
+	// Everything else is left alone: no limit, valid limits (fractional ones too), invalid values.
+	CHECK_EQ(raise_fps_limit_to_minimum(0.0, &raised), 0.0);
+	CHECK(!raised);
+	CHECK_EQ(raise_fps_limit_to_minimum(10.0, &raised), 10.0);
+	CHECK(!raised);
+	CHECK_EQ(raise_fps_limit_to_minimum(59.94, &raised), 59.94);
+	CHECK(!raised);
+	CHECK_EQ(raise_fps_limit_to_minimum(-5.0, &raised), -5.0);
+	CHECK(!raised);
+	CHECK_EQ(raise_fps_limit_to_minimum(2000.0, &raised), 2000.0);
+	CHECK(!raised);
+	CHECK(std::isnan(raise_fps_limit_to_minimum(std::nan(""), &raised)));
+	CHECK(!raised);
+	CHECK(is_valid_fps_limit(59.94));
+	CHECK_EQ(fps_limit_to_interval_us(59.94), 16683u);
+
+	// The settings resolver raises such a value too, with one warning, and records its source.
+	const ResolvedSettings low = resolve_settings({ SettingsLayer{ "project setting", { { keys::REFLEX_FPS_LIMIT, 5.0 } } } });
+	CHECK_EQ(low.settings.reflex_fps_limit, MIN_FPS_LIMIT);
+	CHECK_EQ(low.warnings.size(), static_cast<size_t>(1));
+	CHECK(!low.warnings.empty() && low.warnings[0].find("raised to 10") != std::string::npos);
+	CHECK_EQ(low.source_of.at(keys::REFLEX_FPS_LIMIT), std::string("project setting"));
+	// Still rejected: negative and too high.
+	const ResolvedSettings bad = resolve_settings({ SettingsLayer{ "cfg", { { keys::REFLEX_FPS_LIMIT, -5.0 } } } });
+	CHECK_EQ(bad.settings.reflex_fps_limit, 0.0);
+	CHECK_EQ(bad.warnings.size(), static_cast<size_t>(1));
+	CHECK(bad.source_of.empty());
+}
+
 TEST(loader_name_matches_only_the_vulkan_loader) {
 	using hook::is_vulkan_loader_name;
 	CHECK(is_vulkan_loader_name("vulkan-1.dll"));
@@ -161,4 +198,33 @@ TEST(loader_name_matches_only_the_vulkan_loader) {
 	CHECK(!is_vulkan_loader_name("vulkan-1.dl"));
 	CHECK(!is_vulkan_loader_name("d3d12.dll"));
 	CHECK(!is_vulkan_loader_name(L"sl.interposer.dll"));
+}
+
+TEST(settings_fg_multiplier_rejects_values_outside_the_int_range) {
+	// Non-finite and huge values must be rejected by a range check, never converted to int first.
+	const double bad_values[] = { HUGE_VAL, -HUGE_VAL, 1e300, -1e300, -1.0, std::nan(""), 4.5, 5.0 };
+	for (const double value : bad_values) {
+		SettingsLayer good{ "project setting", { { keys::FG_MULTIPLIER, 3.0 } } };
+		SettingsLayer bad{ "env", { { keys::FG_MULTIPLIER, value } } };
+		const ResolvedSettings r = resolve_settings({ good, bad });
+		CHECK_EQ(r.settings.fg_multiplier, 3); // the earlier valid layer stands
+		CHECK_EQ(r.warnings.size(), size_t(1));
+		CHECK(r.source_of.at(keys::FG_MULTIPLIER) == "project setting");
+	}
+	// The same through the override parser (GODOT_LATENCY_UPSCALING_SETTINGS-style text).
+	for (const char *text : { "inf", "1e300", "-1", "nan" }) {
+		std::vector<std::string> warnings;
+		const SettingsLayer layer = parse_settings_override("env", std::string(keys::FG_MULTIPLIER) + "=" + text, warnings);
+		const ResolvedSettings r = resolve_settings({ layer });
+		CHECK_EQ(r.settings.fg_multiplier, 0); // the default (Auto) stands
+		CHECK_EQ(warnings.size() + r.warnings.size(), size_t(1)); // rejected exactly once, by the parser or the resolver
+		CHECK(r.source_of.find(keys::FG_MULTIPLIER) == r.source_of.end());
+	}
+	// The valid ones still pass.
+	for (const double value : { 0.0, 2.0, 3.0, 4.0 }) {
+		SettingsLayer layer{ "env", { { keys::FG_MULTIPLIER, value } } };
+		const ResolvedSettings r = resolve_settings({ layer });
+		CHECK_EQ(r.settings.fg_multiplier, static_cast<int>(value));
+		CHECK(r.warnings.empty());
+	}
 }

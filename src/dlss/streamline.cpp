@@ -36,7 +36,7 @@ struct Streamline::Api {
 	PFun_slDLSSGetOptimalSettings *DLSSGetOptimalSettings = nullptr;
 	PFun_slDLSSSetOptions *DLSSSetOptions = nullptr;
 	// Frame Generation feature functions (Phase 3; resolved when FG is permitted and the device
-	// exists, but not yet used to drive rendering — a later milestone switches Reflex and evaluates).
+	// exists): DLSS-G's options and state, and the sl.reflex / sl.pcl functions Reflex is driven with.
 	PFun_slDLSSGSetOptions *DLSSGSetOptions = nullptr;
 	PFun_slDLSSGGetState *DLSSGGetState = nullptr;
 	PFun_slReflexSetOptions *ReflexSetOptions = nullptr;
@@ -364,7 +364,7 @@ bool Streamline::initialize(const vk::DeviceContext &, std::string &reason) {
 	}
 	device_ready_ = true;
 	// Phase 3: resolve the Frame Generation plugins' functions now that the device is set (required by
-	// slGetFeatureFunction). Guarded off: this never fails DLSS and nothing drives rendering with them.
+	// slGetFeatureFunction). A failure here never fails DLSS Super Resolution.
 	if (fg_permitted_) {
 		resolve_frame_generation_functions();
 		if (fg_runtime_ready_) {
@@ -418,11 +418,14 @@ void Streamline::resolve_frame_generation_functions() {
 			get(sl::kFeaturePCL, "slPCLGetState", a.PCLGetState);
 	fg_runtime_ready_ = ok;
 	if (ok) {
-		log::info("Streamline: Frame Generation plugins loaded and resolved (not yet driving rendering)");
+		log::info("Streamline: Frame Generation plugins loaded and resolved");
 	} else {
-		// Expected on anything that is not an RTX 40 series+: DLSS Super Resolution is unaffected.
+		// DLSS Super Resolution is unaffected. Reflex is not: with Frame Generation permitted it was
+		// routed through sl.reflex (VK_NV_low_latency2 was kept out of the device), and that is one of
+		// the plugins that did not resolve, so this run has no Reflex.
 		log::warning("Streamline: Frame Generation was permitted but its plugin functions could not be resolved; "
-					 "Frame Generation stays off (Reflex and DLSS are unaffected)");
+					 "Frame Generation stays off and Reflex is unavailable in this run (it was routed through Streamline "
+					 "for Frame Generation). DLSS Super Resolution is unaffected");
 	}
 }
 
@@ -439,6 +442,7 @@ void Streamline::shutdown() {
 	device_ready_ = false;
 	fg_runtime_ready_ = false;
 	fg_request_on_ = false;
+	fg_sent_on_ = false;
 	fg_runtime_ = FrameGenerationRuntime{};
 	fg_token_source_.reset();
 	if (had_fg_reflex) {
@@ -618,6 +622,8 @@ void Streamline::drive_frame_generation(uint32_t viewport_id, uint32_t render_wi
 	// the codepath that interpolates them separately from the backbuffer so the UI does not ghost.
 	options.enableUserInterfaceRecomposition = enable_ui_recomposition ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 	a.DLSSGSetOptions(viewport, options);
+	fg_sent_on_ = fg_request_on_; // what flush_frame_generation_off() has to undo when no evaluation follows
+	fg_viewport_ = viewport_id;
 
 	FrameGenerationRuntime runtime;
 	runtime.num_frames_to_generate = options.numFramesToGenerate;
@@ -636,20 +642,34 @@ void Streamline::drive_frame_generation(uint32_t viewport_id, uint32_t render_wi
 			runtime.active = fg_request_on_ && status == static_cast<uint32_t>(sl::DLSSGStatus::eOk);
 			runtime.recomposition_engaged = enable_ui_recomposition && runtime.active;
 			runtime.num_frames_presented = state.numFramesActuallyPresented;
-			if (status != static_cast<uint32_t>(sl::DLSSGStatus::eOk)) {
-				if ((status & static_cast<uint32_t>(sl::DLSSGStatus::eFailReflexNotDetectedAtRuntime)) != 0) {
-					runtime.status = "Reflex is not active";
-				} else if ((status & static_cast<uint32_t>(sl::DLSSGStatus::eFailResolutionTooLow)) != 0) {
-					runtime.status = "the output resolution is too low";
-				} else if ((status & static_cast<uint32_t>(sl::DLSSGStatus::eFailHDRFormatNotSupported)) != 0) {
-					runtime.status = "the swap-chain format is not supported";
-				} else {
-					runtime.status = "Frame Generation reported a problem";
-				}
-			}
+			runtime.status = fg_runtime_status_text(status, state.minWidthOrHeight); // "" for eOk
 		}
 	}
 	fg_runtime_ = runtime;
+}
+
+void Streamline::flush_frame_generation_off() {
+	// Render thread, like evaluate() (slDLSSGSetOptions is not thread-safe). The request was lowered;
+	// if no evaluation has sent eOff since (none runs in a menu without a 3D camera, with DLSS
+	// disabled, with Auto below 1080p), send it now, once: NVIDIA requires Frame Generation off there,
+	// and DLSS-G would otherwise keep interpolating. The same options an evaluation sends for "off".
+	std::lock_guard<std::mutex> lock(mutex_);
+	Api &a = api();
+	if (!fg_runtime_ready_ || a.DLSSGSetOptions == nullptr || !fg_off_needed(fg_sent_on_, fg_request_on_)) {
+		return;
+	}
+	const sl::ViewportHandle viewport(fg_viewport_);
+	sl::DLSSGOptions options{};
+	options.mode = sl::DLSSGMode::eOff;
+	options.numFramesToGenerate = fg_request_frames_;
+	options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+	a.DLSSGSetOptions(viewport, options);
+	fg_sent_on_ = false;
+	// The cached state described frames that are no longer generated.
+	fg_runtime_.active = false;
+	fg_runtime_.recomposition_engaged = false;
+	fg_runtime_.num_frames_presented = 0;
+	fg_runtime_.status.clear();
 }
 
 bool Streamline::frame_generation_runtime(FrameGenerationRuntime &out) const {

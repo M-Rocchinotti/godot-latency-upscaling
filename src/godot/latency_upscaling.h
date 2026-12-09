@@ -5,12 +5,19 @@
 #include <godot_cpp/classes/object.hpp>
 #include <godot_cpp/core/binder_common.hpp>
 #include <godot_cpp/variant/array.hpp>
+#include <godot_cpp/variant/callable.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/rid.hpp>
+#include <godot_cpp/variant/vector2i.hpp>
 
 #include <cstdint>
+#include <memory>
 
 namespace lu {
+
+namespace reflex {
+class ReflexDevice; // reflex/reflex_device.h
+}
 
 class LatencyUpscaling : public godot::Object {
 	GDCLASS(LatencyUpscaling, godot::Object)
@@ -55,6 +62,11 @@ public:
 	godot::String get_reflex_status() const;
 	void set_reflex_mode(ReflexMode mode);
 	ReflexMode get_reflex_mode() const;
+	// 0 = no limit, else 10 to 1000 frames per second (fractions allowed); a value between 0 and 10 is
+	// raised to 10. Enforced by the Reflex sleep (driver-paced), and by a plain wait where that sleep
+	// does not run: a minimised window, a suspended sleep, and a GPU or driver without Reflex. So it
+	// replaces Engine.max_fps on every machine. Not applied where the addon does not act on the
+	// process at all (general/enabled off, the editor without enable_in_editor).
 	void set_reflex_fps_limit(double fps);
 	double get_reflex_fps_limit() const;
 	godot::Dictionary get_latency_stats() const;
@@ -76,8 +88,20 @@ public:
 	// Throws the upscaler's history away on the next frame: call it on camera cuts the automatic
 	// detection cannot see (a teleport shorter than dlss/cut_distance, a scene change behind a fade).
 	void reset_dlss_history();
-	// DLSS Frame Generation / Multi Frame Generation (Phase 3; guarded off until a later milestone,
-	// so on this version it is unavailable on every GPU and these are inert settings).
+	// The 3D render size and the output size of the frame the upscaler wrote last, and their ratio
+	// (render width / output width). While nothing is upscaled (is_dlss_active() false with the DLSS
+	// backend): 0x0, 0x0 and 1.0. Cheap enough to call every frame (no status dictionary).
+	godot::Vector2i get_render_size() const;
+	godot::Vector2i get_target_size() const;
+	double get_render_scale() const;
+	// The render size NVIDIA's ratio table gives a quality mode at an output size, for a settings menu
+	// (DLSS_QUALITY_AUTO: the mode Auto picks for that size; below 1920x1080, where Auto means "DLSS
+	// off", the output size itself). The DLSS runtime may pick a size that differs by a pixel or two:
+	// get_render_size() is what is really rendered.
+	godot::Vector2i get_dlss_render_size(DlssQuality quality, const godot::Vector2i &target_size) const;
+	// DLSS Frame Generation / Multi Frame Generation (Phase 3). Runs on a GeForce RTX 40 series GPU or
+	// newer when it was enabled at startup (latency_upscaling/fg/enabled and fg/mode), DLSS Super
+	// Resolution or DLAA is upscaling, VSync is off and Godot renders on the main thread.
 	bool is_frame_generation_supported() const; // a GeForce RTX 40 series GPU or newer could run it
 	bool is_frame_generation_active() const; // Frame Generation is generating frames now
 	// Whether DLSS-G is recomposing the clean UI onto presented frames THIS frame (HUD-less + UI layers
@@ -130,6 +154,12 @@ private:
 	void connect_frame_signals();
 	bool frame_generation_vsync_on() const; // Frame Generation needs VSync off on Vulkan
 	void update_frame_generation_request(); // recompute + push the Frame Generation request to the backend
+	void flush_frame_generation_off(); // render thread: the request was lowered
+	// `with_counters` false leaves out the numbers that change every frame (for change detection).
+	godot::String frame_generation_status_text(bool with_counters) const;
+	void reflex_frame(); // on_frame(): the Reflex part (render end, sleep, simulation start)
+	void wait_out_frame_limit(bool reflex_slept); // reflex_fps_limit in a frame without a Reflex sleep
+	void emit_status_changes(); // the *_changed signals, from the main thread
 	void on_frame_pre_draw(); // Reflex
 	void on_upscaler_pre_draw(); // the upscaler's camera tracking
 	void on_render_frame_begin(int64_t frame_id);
@@ -144,8 +174,10 @@ private:
 	ReflexMode mode_ = REFLEX_MODE_ON;
 	double fps_limit_ = 0.0;
 	bool flash_marker_ = true;
-	// Frame Generation's live settings (Phase 3). Stored here like the Reflex mode; guarded off, so
-	// in this version they only feed get_status() and the public getters (no runtime effect).
+	uint32_t fps_interval_us_ = 0; // fps_limit_ as a frame interval (0: no limit)
+	uint64_t frame_start_us_ = 0; // steady clock: when this frame started (only tracked with a limit)
+	// Frame Generation's live settings (Phase 3), stored here like the Reflex mode. They take effect
+	// when Frame Generation is available (see get_frame_generation_status()).
 	FrameGenerationMode fg_mode_ = FRAME_GENERATION_OFF;
 	int mfg_multiplier_ = 0; // 0 = Auto, else 2 / 3 / 4
 	bool fg_request_on_ = false; // the last Frame Generation request pushed to the backend
@@ -156,6 +188,20 @@ private:
 	bool signals_connected_ = false; // Reflex's frame_pre_draw handler
 	bool upscaler_signal_connected_ = false;
 	bool export_check_registered_ = false; // nvidia_runtime_export_check.gd, owned by the editor's exporter
+	// Godot's "Separate" thread model (found out once at startup). In the default model the render
+	// thread is the main thread, so what would be posted to it is called directly.
+	bool separate_render_thread_ = false;
+	godot::Callable takeover_callable_; // run_upscaler_takeovers, built once
+	// The Reflex device of this frame: fetched once per iteration (on_frame) and used until the next.
+	std::shared_ptr<reflex::ReflexDevice> frame_device_;
+	// What the *_changed signals last reported.
+	uint64_t signalled_dlss_serial_ = 0;
+	godot::Vector2i signalled_render_size_;
+	godot::Vector2i signalled_target_size_;
+	godot::String signalled_reflex_status_;
+	godot::String signalled_fg_state_;
+	bool signalled_fg_active_ = false;
+	int slow_poll_countdown_ = 0;
 };
 
 } // namespace lu

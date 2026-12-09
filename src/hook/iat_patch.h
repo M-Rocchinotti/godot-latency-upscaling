@@ -38,4 +38,9 @@ void restore_imports(const std::vector<IatSlot> &slots);
 // Slots that held null are ignored; if none held a value, `real` is returned.
 void *select_chain_target(const std::vector<IatSlot> &slots, void *real, bool *mismatch = nullptr);
 
+// Why the LoadLibrary hook could not be installed when no import slot was patched (the reason
+// loader_hook's install() reports). `patch_error` is the first problem patch_imports reported (PE
+// format, memory protection); empty when the executable simply does not import the functions.
+std::string install_failure_reason(const std::string &patch_error);
+
 } // namespace lu::hook

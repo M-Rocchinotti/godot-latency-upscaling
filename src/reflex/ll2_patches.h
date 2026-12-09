@@ -8,10 +8,17 @@
 
 #include "vk/vk_common.h"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
 namespace lu::reflex {
+
+// The present and submit patches run on every vkQueuePresentKHR / tagged vkQueueSubmit. Up to this
+// many swapchains or submissions per call (Godot: one or two) are patched in storage inside the
+// patch object, without a heap allocation; larger calls fall back to a vector.
+inline constexpr size_t PATCH_INLINE_CAPACITY = 8;
 
 // vkCreateSwapchainKHR: VkSwapchainLatencyCreateInfoNV{latencyModeEnable = VK_TRUE} in front of
 // the host's chain, unless the host chained one itself (its choice is kept).
@@ -48,7 +55,8 @@ public:
 private:
 	VkPresentInfoKHR info_;
 	VkPresentIdKHR id_info_{};
-	std::vector<uint64_t> ids_;
+	std::array<uint64_t, PATCH_INLINE_CAPACITY> inline_ids_{};
+	std::vector<uint64_t> heap_ids_; // only for more than PATCH_INLINE_CAPACITY swapchains
 	bool stamped_ = false;
 };
 
@@ -60,12 +68,15 @@ public:
 	SubmitTagPatch(const SubmitTagPatch &) = delete;
 	SubmitTagPatch &operator=(const SubmitTagPatch &) = delete;
 
-	const VkSubmitInfo *get() const { return copies_.data(); }
+	const VkSubmitInfo *get() const { return copies_; }
 	uint32_t tagged() const { return tagged_; }
 
 private:
-	std::vector<VkSubmitInfo> copies_;
-	std::vector<VkLatencySubmissionPresentIdNV> tags_;
+	std::array<VkSubmitInfo, PATCH_INLINE_CAPACITY> inline_copies_;
+	std::array<VkLatencySubmissionPresentIdNV, PATCH_INLINE_CAPACITY> inline_tags_;
+	std::vector<VkSubmitInfo> heap_copies_; // only for more than PATCH_INLINE_CAPACITY submissions
+	std::vector<VkLatencySubmissionPresentIdNV> heap_tags_;
+	VkSubmitInfo *copies_ = nullptr;
 	uint32_t tagged_ = 0;
 };
 

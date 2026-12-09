@@ -118,14 +118,81 @@ static func licence_text_problem(text: PackedByteArray, lic: Dictionary, pinned:
 	return ""
 
 
+## An installed file moved aside while its replacement goes in.
+const OLD_SUFFIX := ".old"
+const LOCKED_HINT := "close running games and restart the editor, then try again"
+
+
+## Deletes the *.old files an earlier install left in `target_abs` (a DLL that was still loaded
+## then). Returns the names that are still there (still in use).
+static func remove_old_files(target_abs: String) -> PackedStringArray:
+	var left := PackedStringArray()
+	if not DirAccess.dir_exists_absolute(target_abs):
+		return left
+	for file in DirAccess.get_files_at(target_abs):
+		if file.ends_with(OLD_SUFFIX) and DirAccess.remove_absolute(target_abs.path_join(file)) != OK:
+			left.append(file)
+	return left
+
+
+## Moves the staged files into `target_abs` as one set: every file already there is first moved
+## aside (<name>.old); when one cannot be moved (a running game holds it) or a new file cannot be
+## put in place, the files moved aside are put back, so the previous install stays intact. The .old
+## files are deleted at the end (one still in use stays until the next install). Returns "" or what
+## went wrong.
+static func _replace_files(staging: String, target_abs: String, names: Array) -> String:
+	if not remove_old_files(target_abs).is_empty():
+		return "files of an earlier install in %s are still in use: %s" % [target_abs, LOCKED_HINT]
+	var moved := PackedStringArray()
+	var placed := PackedStringArray()
+	var error := ""
+	for file_name: String in names:
+		var destination := target_abs.path_join(file_name)
+		if FileAccess.file_exists(destination):
+			if DirAccess.rename_absolute(destination, destination + OLD_SUFFIX) != OK:
+				error = "%s in %s is in use: %s" % [file_name, target_abs, LOCKED_HINT]
+				break
+			moved.append(file_name)
+	if error == "":
+		for file_name: String in names:
+			if DirAccess.rename_absolute(staging.path_join(file_name), target_abs.path_join(file_name)) != OK:
+				error = "cannot move %s into %s" % [file_name, target_abs]
+				break
+			placed.append(file_name)
+	if error != "":
+		for file_name in placed:
+			DirAccess.remove_absolute(target_abs.path_join(file_name))
+		for file_name in moved:
+			DirAccess.rename_absolute(target_abs.path_join(file_name) + OLD_SUFFIX, target_abs.path_join(file_name))
+		return error
+	remove_old_files(target_abs)
+	return ""
+
+
+## Keeps the folder out of version control (.gitignore "*": NVIDIA's files must not be committed)
+## and out of Godot's resource scan and exported packs (.gdignore: the acceptance record names the
+## user). The addon reads the files by path, which .gdignore does not affect.
+static func protect_folder(target_abs: String) -> void:
+	if not DirAccess.dir_exists_absolute(target_abs):
+		return
+	var ignore := FileAccess.open(target_abs.path_join(".gitignore"), FileAccess.WRITE)
+	if ignore != null:
+		ignore.store_string("*\n")
+	FileAccess.open(target_abs.path_join(".gdignore"), FileAccess.WRITE)
+
+
 ## Installs the manifest's files from the release zip into `target` and records the acceptance.
 ## Refuses unless `accepted` (the developer ticked the licence box) and `acceptance` says who
 ## accepted, when and how: {"accepted_by", "accepted_on" (YYYY-MM-DD), "how", optional
 ## "recorded_with"}. The record never claims the acceptance for the tool. Nothing is written unless
-## every file is in the archive and, with a `pinned` lock (normally lock()), the archive and every
-## file match its SHA-256. Returns "" on success, otherwise what went wrong.
+## every file is in the archive and the archive and every file match the SHA-256 the `pinned` lock
+## (normally lock()) records. An empty `pinned` is an error, not "nothing to verify": only
+## `require_pins` = false (tests with synthetic archives) skips the lock. `archive_sha256` is the
+## archive's SHA-256 when the caller has just computed it (the archive is not hashed again); ""
+## makes this function hash it. An installed runtime is replaced as one set (_replace_files).
+## Returns "" on success, otherwise what went wrong.
 static func install_from_zip(zip_path: String, target: String, accepted: bool, acceptance: Dictionary,
-		pinned: Dictionary = {}) -> String:
+		pinned: Dictionary = {}, require_pins: bool = true, archive_sha256: String = "") -> String:
 	if not accepted:
 		return "the NVIDIA licences were not accepted: nothing was installed"
 	if str(acceptance.get("accepted_by", "")).strip_edges() == "" or str(acceptance.get("how", "")).strip_edges() == "":
@@ -136,10 +203,14 @@ static func install_from_zip(zip_path: String, target: String, accepted: bool, a
 	var m := manifest()
 	if m.is_empty():
 		return "cannot read " + MANIFEST_PATH
-	if not pinned.is_empty():
-		if pinned.get("tag") != m.get("tag") or pinned.get("asset") != m.get("asset"):
-			return "the lock is for %s %s, not %s %s" % [pinned.get("asset"), pinned.get("tag"), m.get("asset"), m.get("tag")]
-		var zip_sha := sha256_file(zip_path)
+	if require_pins and (pinned.is_empty() or str(pinned.get("sha256", "")) == "" or (pinned.get("files", {}) as Dictionary).is_empty()):
+		# Fail closed: without the lock nothing could be verified.
+		return "%s is missing or pins nothing, so the archive cannot be verified: nothing was installed" % LOCK_PATH.get_file()
+	var zip_sha := archive_sha256 if archive_sha256 != "" else sha256_file(zip_path)
+	if require_pins:
+		if pinned.get("repository") != m.get("repository") or pinned.get("tag") != m.get("tag") or pinned.get("asset") != m.get("asset"):
+			return "the lock is for %s %s %s, not %s %s %s" % [pinned.get("repository"), pinned.get("asset"), pinned.get("tag"),
+					m.get("repository"), m.get("asset"), m.get("tag")]
 		if zip_sha != str(pinned.get("sha256", "")):
 			return "the archive (SHA-256 %s) does not match the pinned %s" % [zip_sha, pinned.get("sha256")]
 	var reader := ZIPReader.new()
@@ -163,33 +234,33 @@ static func install_from_zip(zip_path: String, target: String, accepted: bool, a
 	var error := ""
 	for file_name: String in members:
 		var data := reader.read_file(members[file_name])
-		installed_sha[file_name] = sha256_bytes(data)
-		if not pinned.is_empty():
+		# Written under the manifest's own file name: archive paths never reach the disk.
+		var staged := staging.path_join(file_name)
+		var out := FileAccess.open(staged, FileAccess.WRITE)
+		if out == null:
+			error = "cannot write " + staged
+			break
+		var stored := out.store_buffer(data)
+		out.close()
+		# What counts is the file on disk (a full disk truncates it), as tools/fetch_nvidia_sdk.py checks.
+		installed_sha[file_name] = sha256_file(staged)
+		if not stored or installed_sha[file_name] != sha256_bytes(data):
+			error = "%s could not be written completely (is the disk full?)" % staged
+			break
+		if require_pins:
 			var expected := str((pinned.get("files", {}) as Dictionary).get(file_name, {}).get("sha256", ""))
 			if installed_sha[file_name] != expected:
 				error = "%s does not match the pinned SHA-256" % file_name
 				break
-		# Written under the manifest's own file name: archive paths never reach the disk.
-		var out := FileAccess.open(staging.path_join(file_name), FileAccess.WRITE)
-		if out == null:
-			error = "cannot write " + staging.path_join(file_name)
-			break
-		out.store_buffer(data)
-		out.close()
 	reader.close()
 	if error == "":
-		for file_name: String in members:
-			var destination := target_abs.path_join(file_name)
-			if FileAccess.file_exists(destination):
-				DirAccess.remove_absolute(destination)
-			if DirAccess.rename_absolute(staging.path_join(file_name), destination) != OK:
-				error = "cannot move %s into %s" % [file_name, target_abs]
-				break
+		error = _replace_files(staging, target_abs, members.keys())
 	for leftover in DirAccess.get_files_at(staging):
 		DirAccess.remove_absolute(staging.path_join(leftover))
 	DirAccess.remove_absolute(staging)
 	if error != "":
 		return error
+	protect_folder(target_abs)
 	var files := members.keys()
 	files.sort()
 	# The licences accepted, as the installed files that hold them (the same schema as
@@ -210,8 +281,9 @@ static func install_from_zip(zip_path: String, target: String, accepted: bool, a
 		"tag": m["tag"],
 		"commit": m.get("commit", ""),
 		"asset": m["asset"],
-		"sha256": sha256_file(zip_path),
+		"sha256": zip_sha,
 		"files": files,
+		# The same form as tools/fetch_nvidia_sdk.py writes: UTC, YYYY-MM-DDTHH:MM:SSZ.
 		"recorded_at": Time.get_datetime_string_from_system(true) + "Z",
 		"recorded_with": str(acceptance.get("recorded_with", "the editor dialog of the Latency & Upscaling plugin")),
 	}

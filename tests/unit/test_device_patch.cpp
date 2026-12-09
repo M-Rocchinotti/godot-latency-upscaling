@@ -485,3 +485,66 @@ TEST(device_patch_enables_private_data_where_the_host_chains_it_or_prepends_it) 
 	}
 	CHECK(v13.privateData == VK_FALSE); // restored
 }
+
+TEST(device_patch_leaves_a_graphics_family_with_optical_flow_alone) {
+	// A GPU whose graphics family also reports optical flow: the host renders with that queue, so it
+	// is never dropped, even with a single queue in the family.
+	std::vector<VkQueueFamilyProperties> families(2);
+	families[0].queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT | VK_QUEUE_OPTICAL_FLOW_BIT_NV;
+	families[0].queueCount = 1;
+	families[1].queueFlags = VK_QUEUE_TRANSFER_BIT;
+	families[1].queueCount = 2;
+	CustomHost host;
+	host.add(0, 1);
+	host.add(1, 1);
+	host.finish();
+	DeviceRequest request;
+	request.drop_optical_flow_queue = true;
+	DeviceCreatePatch patch(host.chain.info, request, families);
+	const VkDeviceCreateInfo *out = patch.get();
+	CHECK_EQ(patch.dropped_optical_flow_family(), -1);
+	CHECK_EQ(out->queueCreateInfoCount, 2u);
+	const VkDeviceQueueCreateInfo *graphics = entry_for(out, 0);
+	CHECK(graphics != nullptr && graphics->queueCount == 1u);
+}
+
+TEST(device_patch_leaves_an_optical_flow_family_with_several_queues_alone) {
+	// Room for the host's queue and the interposer's: nothing collides, nothing is dropped.
+	std::vector<VkQueueFamilyProperties> families = nvidia_like_families();
+	families[4].queueCount = 2;
+	CustomHost host;
+	for (uint32_t family = 0; family < 5; ++family) {
+		host.add(family, 1);
+	}
+	host.finish();
+	DeviceRequest request;
+	request.drop_optical_flow_queue = true;
+	DeviceCreatePatch patch(host.chain.info, request, families);
+	CHECK_EQ(patch.dropped_optical_flow_family(), -1);
+	CHECK_EQ(patch.get()->queueCreateInfoCount, 5u);
+	CHECK(entry_for(patch.get(), 4) != nullptr);
+}
+
+TEST(device_patch_drops_only_the_first_dedicated_optical_flow_family) {
+	// Two dedicated optical-flow families (4 and 5): the remap covers one family, so only the first
+	// loses the host's queue.
+	std::vector<VkQueueFamilyProperties> families = nvidia_like_families();
+	VkQueueFamilyProperties second{};
+	second.queueFlags = VK_QUEUE_OPTICAL_FLOW_BIT_NV;
+	second.queueCount = 1;
+	families.push_back(second);
+	CustomHost host;
+	for (uint32_t family = 0; family < 6; ++family) {
+		host.add(family, 1);
+	}
+	host.finish();
+	DeviceRequest request;
+	request.drop_optical_flow_queue = true;
+	DeviceCreatePatch patch(host.chain.info, request, families);
+	const VkDeviceCreateInfo *out = patch.get();
+	CHECK_EQ(patch.dropped_optical_flow_family(), 4);
+	CHECK_EQ(out->queueCreateInfoCount, 5u);
+	CHECK(entry_for(out, 4) == nullptr);
+	const VkDeviceQueueCreateInfo *kept = entry_for(out, 5);
+	CHECK(kept != nullptr && kept->queueCount == 1u);
+}

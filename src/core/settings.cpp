@@ -48,6 +48,14 @@ bool is_valid_fps_limit(double fps_limit) {
 	return fps_limit == 0.0 || (fps_limit >= MIN_FPS_LIMIT && fps_limit <= MAX_FPS_LIMIT);
 }
 
+double raise_fps_limit_to_minimum(double fps_limit, bool *raised) {
+	const bool below = fps_limit > 0.0 && fps_limit < MIN_FPS_LIMIT; // false for NaN
+	if (raised != nullptr) {
+		*raised = below;
+	}
+	return below ? MIN_FPS_LIMIT : fps_limit;
+}
+
 unsigned int fps_limit_to_interval_us(double fps_limit) {
 	if (!is_valid_fps_limit(fps_limit) || fps_limit == 0.0) {
 		return 0;
@@ -81,8 +89,8 @@ const char *frame_generation_mode_name(FrameGenerationMode mode) {
 	return "unknown";
 }
 
-bool fg_permitted(bool fg_enabled, FrameGenerationMode fg_mode, bool hardware_supported) {
-	return fg_enabled && fg_mode != FrameGenerationMode::Off && hardware_supported;
+bool fg_permitted(bool fg_enabled, FrameGenerationMode fg_mode, bool hardware_supported, bool runtime_ready) {
+	return fg_enabled && fg_mode != FrameGenerationMode::Off && hardware_supported && runtime_ready;
 }
 
 SettingsLayer parse_settings_override(const std::string &name, const std::string &text, std::vector<std::string> &warnings) {
@@ -183,11 +191,19 @@ ResolvedSettings resolve_settings(const std::vector<SettingsLayer> &layers) {
 					out.settings.dlss_cut_distance = value;
 				}
 			} else if (key == keys::REFLEX_FPS_LIMIT) {
-				if (!is_valid_fps_limit(value)) {
+				bool raised = false;
+				const double limit = raise_fps_limit_to_minimum(value, &raised);
+				if (!is_valid_fps_limit(limit)) {
 					out.warnings.push_back(describe(layer, key, value, "0 or a limit from 10 to 1000"));
 					accepted = false;
 				} else {
-					out.settings.reflex_fps_limit = value;
+					if (raised) {
+						char buffer[256];
+						std::snprintf(buffer, sizeof(buffer), "%s: '%s' = %g raised to %g, the lowest frame-rate limit",
+								layer.name.c_str(), key.c_str(), value, limit);
+						out.warnings.push_back(buffer);
+					}
+					out.settings.reflex_fps_limit = limit;
 				}
 			} else if (key == keys::FG_MODE) {
 				if (value != 0.0 && value != 1.0) {
@@ -197,7 +213,9 @@ ResolvedSettings resolve_settings(const std::vector<SettingsLayer> &layers) {
 					out.settings.fg_mode = static_cast<FrameGenerationMode>(static_cast<int>(value));
 				}
 			} else if (key == keys::FG_MULTIPLIER) {
-				if (value != std::floor(value) || !is_valid_mfg_multiplier(static_cast<int>(value))) {
+				// Range-checked before the cast: converting inf, nan or a huge double to int is undefined.
+				if (!(value >= 0.0 && value <= 4.0) || value != std::floor(value) ||
+						!is_valid_mfg_multiplier(static_cast<int>(value))) {
 					out.warnings.push_back(describe(layer, key, value, "0 (Auto), 2, 3 or 4"));
 					accepted = false;
 				} else {

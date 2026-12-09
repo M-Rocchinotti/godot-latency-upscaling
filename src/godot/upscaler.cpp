@@ -1,10 +1,12 @@
 #include "godot/upscaler.h"
 
 #include "core/log.h"
+#include "core/testing.h"
 #include "dlss/dlss_feature.h"
 #include "dlss/jitter.h"
 #include "godot/bootstrap.h"
 #include "godot/reference_upscaler_glsl.h"
+#include "upscale/camera_constants.h"
 #include "upscale/image_usage.h"
 #include "upscale/reference_params.h"
 #include "upscale/upscale_feature.h"
@@ -56,6 +58,21 @@ constexpr uint32_t UBO_TAA_JITTER_OFFSET = 2824;
 // the current-to-previous UV delta (prev_uv = uv + velocity).
 constexpr float JITTER_SIGN_X = 1.0f;
 constexpr float JITTER_SIGN_Y = 1.0f;
+
+// update() calls without a newly upscaled frame before the upscaler counts as idle. One or two are
+// normal: Godot runs its own FSR2 for a frame whenever it re-configures the buffers (a resize), and
+// with a separate render thread a frame can finish after the iteration that started it.
+constexpr int IDLE_UPDATES = 3;
+// Frames in a row whose render buffers lack an input before that is a failure (not a transition).
+constexpr int MISSING_BUFFER_FRAMES = 8;
+
+uint64_t pack_size(const Vector2i &size) {
+	return (static_cast<uint64_t>(static_cast<uint32_t>(size.x)) << 32) | static_cast<uint32_t>(size.y);
+}
+
+Vector2i unpack_size(uint64_t packed) {
+	return Vector2i(static_cast<int>(packed >> 32), static_cast<int>(packed & 0xffffffffu));
+}
 
 bool effect_in(const Ref<Compositor> &compositor, const Ref<LatencyUpscalingEffect> &effect) {
 	if (compositor.is_null()) {
@@ -162,6 +179,10 @@ void Upscaler::configure(UpscaleBackend backend, const std::string &reason, upsc
 	dlss_provider_ = backend == UpscaleBackend::Dlss ? dlss::DlssFeature::get().backend() : nullptr;
 	dlss_recorder_.set_provider(dlss_provider_);
 	backend_reason_ = reason;
+	// Until the first update(): with a backend, "off: starting"; without one the backend's reason
+	// is the answer for the whole run (update() then does nothing at all).
+	inactive_reason_ = backend == UpscaleBackend::None ? reason : "starting";
+	last_reason_ = inactive_reason_; // the baseline of status_serial()
 	quality_ = quality;
 	preset_ = preset;
 	enabled_ = enabled;
@@ -193,19 +214,45 @@ void Upscaler::set_test_velocity_fill(int mode) {
 }
 
 bool Upscaler::is_active() const {
-	return applied_ && inactive_reason_.empty();
+	return applied_ && inactive_reason_.empty() && upscaling_;
 }
 
-std::string Upscaler::reason() const {
+const std::string &Upscaler::reason_ref() const {
 	if (backend_ == UpscaleBackend::None) {
 		return backend_reason_;
 	}
-	return inactive_reason_;
+	return inactive_reason_.empty() ? idle_reason_ : inactive_reason_;
+}
+
+std::string Upscaler::reason() const {
+	if (is_active()) {
+		return std::string();
+	}
+	const std::string &why = reason_ref();
+	return why.empty() ? std::string("starting") : why;
+}
+
+bool Upscaler::sizes(Vector2i &render, Vector2i &target) const {
+	if (!is_active()) {
+		render = Vector2i();
+		target = Vector2i();
+		return false;
+	}
+	render = unpack_size(render_size_packed_.load(std::memory_order_relaxed));
+	target = unpack_size(target_size_packed_.load(std::memory_order_relaxed));
+	return true;
 }
 
 void Upscaler::set_frame_generation(bool on, uint32_t num_frames_to_generate) {
+	fg_request_on_.store(on && dlss_provider_ != nullptr, std::memory_order_relaxed);
 	if (dlss_provider_ != nullptr) { // set once at SCENE init; the backend guards its own threading
 		dlss_provider_->set_frame_generation_request(on, num_frames_to_generate);
+	}
+}
+
+void Upscaler::flush_frame_generation_off() {
+	if (dlss_provider_ != nullptr) {
+		dlss_provider_->flush_frame_generation_off();
 	}
 }
 
@@ -216,40 +263,123 @@ bool Upscaler::frame_generation_runtime(dlss::UpscalerProvider::FrameGenerationR
 void Upscaler::set_hudless_source(const godot::RID &texture) {
 	std::lock_guard<std::mutex> lock(snapshot_mutex_);
 	snapshot_.hudless_source = texture; // resolved on the render thread; only used when Frame Generation drives
+	snapshot_.hudless_serial++;
 }
 
 void Upscaler::set_ui_layer(const godot::RID &texture) {
 	std::lock_guard<std::mutex> lock(snapshot_mutex_);
 	snapshot_.ui_layer = texture;
+	snapshot_.ui_serial++;
 }
 
 void Upscaler::update() {
+	if (backend_ == UpscaleBackend::None) {
+		// The common case (no RTX GPU, no NVIDIA runtime, the editor): nothing is ever applied and the
+		// reason is the backend's for the whole run, so not a single engine call per frame.
+		return;
+	}
 	SceneTree *tree = Object::cast_to<SceneTree>(Engine::get_singleton()->get_main_loop());
 	Window *root = tree != nullptr ? tree->get_root() : nullptr;
-	if (root == nullptr || Engine::get_singleton()->is_editor_hint()) {
+	if (root == nullptr) {
 		return;
 	}
-	if (backend_ == UpscaleBackend::None || !enabled_) {
-		inactive_reason_ = backend_ == UpscaleBackend::None ? backend_reason_ : "disabled (dlss/enabled is off)";
+	update_state(root);
+	if (!upscaling_ && inactive_reason_.empty() && idle_reason_.empty()) {
+		idle_reason_ = "starting";
+	}
+	const bool active = is_active();
+	const std::string &why = reason_ref();
+	// The resolved quality is only part of the status while active ("active (Quality, ...)").
+	if (active != last_active_ || (active && resolved_quality_ != last_quality_) || why != last_reason_) {
+		last_active_ = active;
+		last_quality_ = resolved_quality_;
+		last_reason_ = why;
+		status_serial_++;
+	}
+}
+
+void Upscaler::adopt_user_scaling(Window *root) {
+	// Whatever the node reports that this class did not write is the game's own choice (a settings
+	// menu changing the scaling mode while DLSS is on): that is what is restored on give-back.
+	const int mode = static_cast<int>(root->get_scaling_3d_mode());
+	if (mode != written_scaling_mode_) {
+		saved_scaling_mode_ = mode;
+	}
+	const float scale = root->get_scaling_3d_scale();
+	if (std::fabs(scale - written_scaling_scale_) > 1e-4f) {
+		saved_scaling_scale_ = scale;
+	}
+}
+
+bool Upscaler::cached_optimal_size(upscale::Size target, upscale::Quality mode, dlss::ImageSize &out) {
+	if (dlss_provider_ == nullptr || target.width == 0 || target.height == 0) {
+		return false;
+	}
+	if (!optimal_valid_ || optimal_target_.width != target.width || optimal_target_.height != target.height || optimal_mode_ != mode) {
+		dlss::ImageSize size;
+		optimal_valid_ = false;
+		if (!dlss_provider_->optimal_render_size(dlss::ImageSize{ target.width, target.height }, mode, size) || size.width == 0) {
+			return false; // not cached: asked again next frame (e.g. before the device is initialised)
+		}
+		optimal_target_ = target;
+		optimal_mode_ = mode;
+		optimal_size_ = size;
+		optimal_valid_ = true;
+	}
+	out = optimal_size_;
+	return true;
+}
+
+void Upscaler::update_state(Window *root) {
+	if (failed_.load(std::memory_order_relaxed)) {
+		// A permanent failure on the render thread (no pipeline, no inputs): stop claiming to upscale
+		// and give the viewport back, so Godot renders the 3D scene itself again.
+		if (!failure_reported_) {
+			failure_reported_ = true;
+			std::lock_guard<std::mutex> lock(stats_mutex_);
+			inactive_reason_ = "the upscaler failed and was switched off: " + failure_;
+		}
 		if (applied_) {
-			restore_viewport_and_camera();
+			restore_viewport_and_camera(upscale::GiveBack::Failed);
 		}
 		return;
 	}
-	// Auto picks the mode from the output size (NVIDIA's table): below 1920x1080 it means "off".
-	Vector2i target = root->get_size();
-	{
-		std::lock_guard<std::mutex> lock(stats_mutex_);
-		if (stats_.target_width > 0) {
-			target = Vector2i(stats_.target_width, stats_.target_height);
+	if (!enabled_) {
+		inactive_reason_ = "disabled (dlss/enabled is off)";
+		if (applied_) {
+			restore_viewport_and_camera(upscale::GiveBack::Disabled);
 		}
+		return;
 	}
+	const Vector2i root_size = root->get_size();
+	const upscale::Size root_pixels{ static_cast<uint32_t>(root_size.x > 0 ? root_size.x : 0),
+		static_cast<uint32_t>(root_size.y > 0 ? root_size.y : 0) };
+	// What the render thread did since the last update().
+	const uint64_t upscaled = upscaled_frames_.load(std::memory_order_relaxed);
+	if (upscaled != seen_upscaled_) {
+		seen_upscaled_ = upscaled;
+		if (applied_) { // not a late frame from before a give-back
+			const Vector2i sampled = unpack_size(target_size_packed_.load(std::memory_order_relaxed));
+			idle_updates_ = 0;
+			upscaled_since_apply_ = true;
+			sampled_target_ = upscale::Size{ static_cast<uint32_t>(sampled.x), static_cast<uint32_t>(sampled.y) };
+			root_at_sample_ = root_pixels;
+		}
+	} else if (idle_updates_ <= IDLE_UPDATES) {
+		idle_updates_++;
+	}
+	// Auto picks the mode from the output size (NVIDIA's table): below 1920x1080 it means "off". The
+	// render buffers' target size counts while it is current, the root viewport's size otherwise
+	// (upscale::decision_target_size: after the window grew back, nothing is upscaled to say so).
+	const upscale::Size target = upscale::decision_target_size(root_pixels, sampled_target_, root_at_sample_);
 	upscale::Quality mode = quality_;
-	if (mode == upscale::Quality::Auto &&
-			!upscale::resolve_auto(upscale::Size{ static_cast<uint32_t>(target.x), static_cast<uint32_t>(target.y) }, mode)) {
+	if (mode == upscale::Quality::Auto && !upscale::resolve_auto(target, mode)) {
 		inactive_reason_ = "Auto: output below 1920x1080, where NVIDIA recommends DLSS off";
 		if (applied_) {
-			restore_viewport_and_camera();
+			// The sample that just said "below 1920x1080" is kept (upscale::keep_target_sample): it is
+			// what keeps Auto off while the window, which may be larger than a stretched viewport's
+			// render target, stays as it is.
+			restore_viewport_and_camera(upscale::GiveBack::AutoOff);
 		}
 		return;
 	}
@@ -261,18 +391,20 @@ void Upscaler::update() {
 	// DLSS asks for; otherwise NVIDIA's ratio.
 	float scale = upscale::render_scale(mode);
 	dlss::ImageSize optimal;
-	if (dlss_provider_ != nullptr && target.x > 0 &&
-			dlss_provider_->optimal_render_size(dlss::ImageSize{ static_cast<uint32_t>(target.x), static_cast<uint32_t>(target.y) },
-					mode, optimal) &&
-			optimal.width > 0) {
+	if (cached_optimal_size(target, mode, optimal)) {
 		// DLAA: exactly 1 (above 1 Godot leaves the FSR2 slot for bilinear downsampling).
-		scale = optimal.width >= static_cast<uint32_t>(target.x) ? 1.0f :
-																  (static_cast<float>(optimal.width) + 0.5f) / static_cast<float>(target.x);
+		scale = optimal.width >= target.width ? 1.0f : (static_cast<float>(optimal.width) + 0.5f) / static_cast<float>(target.width);
 	}
 	if (!applied_) {
 		saved_scaling_mode_ = root->get_scaling_3d_mode();
 		saved_scaling_scale_ = root->get_scaling_3d_scale();
+		// Fetched once per takeover: with a separate render thread this call waits for that thread.
+		render_target_id_ = RenderingServer::get_singleton()->viewport_get_render_target(root->get_viewport_rid()).get_id();
 		applied_ = true;
+		upscaled_since_apply_ = false;
+		idle_updates_ = 0;
+	} else {
+		adopt_user_scaling(root);
 	}
 	if (root->get_scaling_3d_mode() != Viewport::SCALING_3D_MODE_FSR2) {
 		root->set_scaling_3d_mode(Viewport::SCALING_3D_MODE_FSR2);
@@ -280,9 +412,11 @@ void Upscaler::update() {
 	if (std::fabs(root->get_scaling_3d_scale() - scale) > 1e-4f) {
 		root->set_scaling_3d_scale(scale);
 	}
+	written_scaling_mode_ = static_cast<int>(Viewport::SCALING_3D_MODE_FSR2);
+	written_scaling_scale_ = scale;
 	{
 		std::lock_guard<std::mutex> lock(snapshot_mutex_);
-		snapshot_.render_target = RenderingServer::get_singleton()->viewport_get_render_target(root->get_viewport_rid()).get_id();
+		snapshot_.render_target = render_target_id_;
 		// renderer_viewport.cpp: log2(min(scale, 1)) + the viewport's own bias.
 		snapshot_.mipmap_bias = std::log2(std::fmin(scale, 1.0f)) + root->get_texture_mipmap_bias();
 		snapshot_.anisotropic_filtering = static_cast<int>(root->get_anisotropic_filtering_level());
@@ -291,7 +425,20 @@ void Upscaler::update() {
 	}
 
 	// 2. The current camera carries our effect (normally done by pre_draw() already).
-	track_camera(root);
+	const bool has_camera = track_camera(root, true);
+
+	// 3. "Active" means frames are really being upscaled: not in a menu without a 3D camera, not
+	// before the first takeover, not while nothing is drawn.
+	upscaling_ = upscaled_since_apply_ && idle_updates_ <= IDLE_UPDATES;
+	if (upscaling_) {
+		idle_reason_.clear();
+	} else if (!has_camera) {
+		idle_reason_ = "no 3D camera in the main viewport";
+	} else if (!upscaled_since_apply_) {
+		idle_reason_ = "starting";
+	} else {
+		idle_reason_ = "the main viewport is not being rendered";
+	}
 }
 
 void Upscaler::pre_draw() {
@@ -300,7 +447,7 @@ void Upscaler::pre_draw() {
 	}
 	SceneTree *tree = Object::cast_to<SceneTree>(Engine::get_singleton()->get_main_loop());
 	if (Window *root = tree != nullptr ? tree->get_root() : nullptr) {
-		track_camera(root);
+		track_camera(root, false); // update() verifies the effect list once per iteration
 	}
 }
 
@@ -308,10 +455,10 @@ void Upscaler::pre_draw() {
 // frame renders (frame_pre_draw), so a camera made current during this frame's processing is upscaled
 // from its first frame on, and the switch reaches the render thread in the same frame: a switch is
 // a camera cut (the history of another view must not be blended into it).
-void Upscaler::track_camera(Window *root) {
+bool Upscaler::track_camera(Window *root, bool verify_effects) {
 	Camera3D *camera = root->get_camera_3d();
 	if (camera == nullptr) {
-		return;
+		return false;
 	}
 	if (camera->get_instance_id() != camera_id_) {
 		if (camera_id_ != 0) {
@@ -324,9 +471,14 @@ void Upscaler::track_camera(Window *root) {
 		}
 		camera_id_ = camera->get_instance_id();
 		camera_original_compositor_ = camera->get_compositor();
+		merged_compositor_ = Ref<Compositor>();
 	}
-	if (!effect_in(camera->get_compositor(), effect_)) {
-		Ref<Compositor> base = camera->get_compositor();
+	const Ref<Compositor> current = camera->get_compositor();
+	if (!verify_effects && merged_compositor_.is_valid() && current == merged_compositor_) {
+		return true; // still the compositor installed here
+	}
+	if (!effect_in(current, effect_)) {
+		Ref<Compositor> base = current;
 		if (base.is_null()) {
 			base = world_environment_compositor(root);
 		}
@@ -339,14 +491,26 @@ void Upscaler::track_camera(Window *root) {
 		merged.instantiate();
 		merged->set_compositor_effects(effects);
 		camera->set_compositor(merged); // runtime only: never saved, restored on shutdown
+		merged_compositor_ = merged;
 	}
+	return true;
 }
 
-void Upscaler::restore_viewport_and_camera() {
+void Upscaler::restore_viewport_and_camera(upscale::GiveBack reason) {
 	SceneTree *tree = Object::cast_to<SceneTree>(Engine::get_singleton()->get_main_loop());
 	Window *root = tree != nullptr ? tree->get_root() : nullptr;
 	if (root != nullptr && applied_) {
-		root->set_scaling_3d_mode(static_cast<Viewport::Scaling3DMode>(saved_scaling_mode_));
+		adopt_user_scaling(root);
+		const Viewport::Scaling3DMode saved = static_cast<Viewport::Scaling3DMode>(saved_scaling_mode_);
+		if (root->get_scaling_3d_mode() == saved) {
+			// The project's own mode is the one the viewport is in (FSR2, e.g. FSR2 at scale 1 and
+			// DLAA): Viewport::set_scaling_3d_mode() and RenderingServer's viewport_set_scaling_3d_scale()
+			// return early for an unchanged value, so Godot would never re-configure the render buffers
+			// this class took over and the 3D image would freeze. A detour over another mode makes
+			// viewport_set_scaling_3d_mode() run _configure_3d_render_buffers() (renderer_viewport.cpp).
+			root->set_scaling_3d_mode(Viewport::SCALING_3D_MODE_BILINEAR);
+		}
+		root->set_scaling_3d_mode(saved);
 		root->set_scaling_3d_scale(saved_scaling_scale_);
 	}
 	if (Camera3D *camera = Object::cast_to<Camera3D>(ObjectDB::get_instance(camera_id_))) {
@@ -354,15 +518,34 @@ void Upscaler::restore_viewport_and_camera() {
 	}
 	camera_id_ = 0;
 	camera_original_compositor_ = Ref<Compositor>();
+	merged_compositor_ = Ref<Compositor>();
 	applied_ = false;
+	upscaling_ = false;
+	upscaled_since_apply_ = false;
+	idle_reason_.clear();
+	render_target_id_ = 0;
+	// Nothing is upscaled from here on, so the published sizes describe no frame any more. The sample
+	// update() decides with is another matter: see upscale::keep_target_sample.
+	if (!upscale::keep_target_sample(reason)) {
+		sampled_target_ = upscale::Size{};
+		root_at_sample_ = upscale::Size{};
+	}
+	render_size_packed_.store(0, std::memory_order_relaxed);
+	target_size_packed_.store(0, std::memory_order_relaxed);
+	{
+		std::lock_guard<std::mutex> lock(stats_mutex_);
+		stats_.render_width = stats_.render_height = 0;
+		stats_.target_width = stats_.target_height = 0;
+	}
 	std::lock_guard<std::mutex> lock(snapshot_mutex_);
 	snapshot_.render_target = 0;
 }
 
 void Upscaler::shutdown() {
 	if (applied_) {
-		restore_viewport_and_camera();
+		restore_viewport_and_camera(upscale::GiveBack::Shutdown);
 	}
+	optimal_valid_ = false; // the runtime that answered is about to go away
 	effect_.unref(); // the camera no longer references it either
 }
 
@@ -371,6 +554,8 @@ Dictionary Upscaler::status() const {
 	d["backend"] = upscale_backend_name(backend_);
 	d["enabled"] = enabled_;
 	d["active"] = is_active();
+	d["viewport_taken_over"] = applied_; // the root viewport is in the FSR2 slot for the upscaler
+	d["failed"] = failed_.load(); // a permanent failure: the viewport was given back
 	d["reason"] = String::utf8(reason().c_str());
 	d["quality"] = upscale::quality_name(quality_);
 	d["resolved_quality"] = is_active() ? upscale::quality_name(resolved_quality_) : "";
@@ -421,15 +606,12 @@ Dictionary Upscaler::status() const {
 	dlss_frames["evaluated"] = static_cast<int64_t>(evaluated.evaluated);
 	dlss_frames["missing_job"] = static_cast<int64_t>(evaluated.missing_job);
 	dlss_frames["failed"] = static_cast<int64_t>(evaluated.failed);
+	dlss_frames["carried_resets"] = static_cast<int64_t>(evaluated.carried_resets);
 	dlss_frames["last_error"] = String::utf8(evaluated.last_error.c_str());
 	if (dlss_provider_ != nullptr) {
 		dlss_frames["runtime"] = String::utf8(dlss_provider_->version().c_str());
-		dlss::ImageSize optimal;
-		if (stats_.target_width > 0 &&
-				dlss_provider_->optimal_render_size(dlss::ImageSize{ static_cast<uint32_t>(stats_.target_width),
-															static_cast<uint32_t>(stats_.target_height) },
-						resolved_quality_, optimal)) {
-			dlss_frames["optimal_render_size"] = Vector2i(static_cast<int>(optimal.width), static_cast<int>(optimal.height));
+		if (optimal_valid_ && applied_) { // what update() asked the runtime once for this target size and mode
+			dlss_frames["optimal_render_size"] = Vector2i(static_cast<int>(optimal_size_.width), static_cast<int>(optimal_size_.height));
 		}
 	}
 	d["dlss_frames"] = dlss_frames;
@@ -446,7 +628,23 @@ void Upscaler::set_error(const std::string &error) {
 	}
 }
 
+// A failure nothing will repair (no pipeline, no inputs): update() gives the viewport back and
+// reports it, instead of "active" with a 3D image nobody writes.
+void Upscaler::fail(const std::string &error) {
+	set_error(error);
+	{
+		std::lock_guard<std::mutex> lock(stats_mutex_);
+		if (failure_.empty()) {
+			failure_ = error;
+		}
+	}
+	failed_.store(true, std::memory_order_relaxed);
+}
+
 void Upscaler::render(RenderData *data) {
+	if (failed_.load(std::memory_order_relaxed)) {
+		return; // update() is giving the viewport back
+	}
 	Ref<RenderSceneBuffersRD> rb = data->get_render_scene_buffers();
 	if (rb.is_null()) {
 		return;
@@ -525,6 +723,14 @@ bool Upscaler::ensure_pipeline() {
 	if (pipeline_.is_valid() || pipeline_failed_) {
 		return pipeline_.is_valid();
 	}
+#ifdef DEBUG_ENABLED
+	// Test fault (GODOT_LATENCY_UPSCALING_TEST_FAULT=upscaler_pipeline): the pipeline cannot be created.
+	if (testing::fault("upscaler_pipeline")) {
+		pipeline_failed_ = true;
+		fail("reference upscaler pipeline could not be created (test fault upscaler_pipeline)");
+		return false;
+	}
+#endif
 	RenderingDevice *rd = RenderingServer::get_singleton()->get_rendering_device();
 	Ref<RDShaderSource> source;
 	source.instantiate();
@@ -533,7 +739,7 @@ bool Upscaler::ensure_pipeline() {
 	const String error = spirv.is_valid() ? spirv->get_stage_compile_error(RenderingDevice::SHADER_STAGE_COMPUTE) : String("no SPIR-V");
 	if (!error.is_empty()) {
 		pipeline_failed_ = true;
-		set_error(std::string("reference upscaler shader: ") + error.utf8().get_data());
+		fail(std::string("reference upscaler shader: ") + error.utf8().get_data());
 		return false;
 	}
 	shader_ = rd->shader_create_from_spirv(spirv, "LatencyUpscaling reference upscaler");
@@ -548,7 +754,7 @@ bool Upscaler::ensure_pipeline() {
 	sampler_ = rd->sampler_create(sampler);
 	if (!pipeline_.is_valid() || !sampler_.is_valid()) {
 		pipeline_failed_ = true;
-		set_error("reference upscaler pipeline could not be created");
+		fail("reference upscaler pipeline could not be created");
 		return false;
 	}
 	if (backend_ == UpscaleBackend::Dlss) {
@@ -602,17 +808,29 @@ dlss::EvaluateImage evaluate_image(RenderingDevice *rd, const RID &texture, VkIm
 
 // Resolve a game-provided texture to a Vulkan image for Frame Generation's HUD-less recomposition.
 // The game passes what GDScript naturally produces — a RenderingServer texture RID (a viewport's
-// ViewportTexture) — so convert it to the backing RenderingDevice texture first. A few engine
-// textures have no RD backing (then texture_get_rd_texture returns an empty RID); fall back to
-// treating the RID as an RD texture, and if neither yields an image the EvaluateImage stays invalid,
-// which keeps Frame Generation on the present-only path (no regression).
-dlss::EvaluateImage game_evaluate_image(RenderingDevice *rd, const RID &rs_texture, VkImageLayout layout) {
-	if (!rs_texture.is_valid()) {
+// ViewportTexture) — so convert it to the backing RenderingDevice texture first. A texture without
+// an RD backing, or a RID the game has freed meanwhile, yields no image: the EvaluateImage stays
+// invalid, which keeps Frame Generation on the present-only path (no regression). Such a RID is
+// looked up again only every so many frames (`retry`, dlss::LayerResolveRetry): a texture that was
+// merely not allocated yet comes back by itself, and a freed one, for which the engine reports an
+// error per lookup, costs an error every few seconds at most, not one per frame. (A
+// RenderingServer RID is never handed to RenderingDevice: the two are different id spaces.)
+dlss::EvaluateImage game_evaluate_image(RenderingDevice *rd, const RID &rs_texture, uint64_t serial, dlss::LayerResolveRetry &retry,
+		VkImageLayout layout) {
+	if (!rs_texture.is_valid() || !retry.should_try(serial)) {
 		return dlss::EvaluateImage();
 	}
+	dlss::EvaluateImage image;
 	const RID rd_texture = RenderingServer::get_singleton()->texture_get_rd_texture(rs_texture);
-	const RID &texture = rd_texture.is_valid() ? rd_texture : rs_texture;
-	return evaluate_image(rd, texture, layout);
+	if (rd_texture.is_valid() && rd->texture_is_valid(rd_texture)) {
+		image = evaluate_image(rd, rd_texture, layout);
+	}
+	if (image.valid()) {
+		retry.resolved();
+	} else {
+		retry.failed(serial);
+	}
+	return image;
 }
 
 // Row-major copy of a Godot (column-major) projection.
@@ -669,9 +887,19 @@ void Upscaler::set_dlss_job(uint32_t job, RenderSceneBuffersRD *rb, const RID &v
 	in.output = evaluate_image(rd, rb->get_texture(buffers_context(), upscaled_name()), VK_IMAGE_LAYOUT_GENERAL);
 	// Frame Generation HUD-less recomposition (milestone H6): the game's HUD-less 3D colour and UI
 	// layer, if it set them. Both are composited images Godot samples, so shader-read-only is their
-	// layout at the marker; the backend only tags them when Frame Generation drives.
-	in.hud_less = game_evaluate_image(rd, snap.hudless_source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-	in.ui = game_evaluate_image(rd, snap.ui_layer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+	// layout at the marker. The backend only tags them when Frame Generation drives, so they are
+	// only resolved while Frame Generation is requested: with it off nothing is looked up.
+	const bool fg_requested = fg_request_on_.load(std::memory_order_relaxed);
+	if (fg_requested && !fg_request_was_on_) {
+		hudless_retry_.reset(); // Frame Generation was switched on (again): look both up at once
+		ui_retry_.reset();
+	}
+	fg_request_was_on_ = fg_requested;
+	if (fg_requested) {
+		in.hud_less = game_evaluate_image(rd, snap.hudless_source, snap.hudless_serial, hudless_retry_,
+				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		in.ui = game_evaluate_image(rd, snap.ui_layer, snap.ui_serial, ui_retry_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+	}
 	// Whether the game SET each RID (non-empty), independent of whether it resolved to a Vulkan image:
 	// the status surface reports "provided" and "valid" separately so a non-resolving RID can be told
 	// apart from one the game never set.
@@ -693,19 +921,33 @@ void Upscaler::set_dlss_job(uint32_t job, RenderSceneBuffersRD *rb, const RID &v
 	row_major(projection.inverse(), in.clip_to_view);
 	row_major(camera.clip_to_prev, in.clip_to_prev_clip);
 	row_major(camera.clip_to_prev.inverse(), in.prev_clip_to_clip);
+	in.camera_pos[0] = static_cast<float>(transform.origin.x);
+	in.camera_pos[1] = static_cast<float>(transform.origin.y);
+	in.camera_pos[2] = static_cast<float>(transform.origin.z);
+	// Unit axes (a scaled camera node scales its basis).
 	const Basis &basis = transform.basis;
-	const Vector3 axes[4] = { transform.origin, basis.get_column(1), basis.get_column(0), -basis.get_column(2) };
-	float *targets[4] = { in.camera_pos, in.camera_up, in.camera_right, in.camera_forward };
-	for (int i = 0; i < 4; ++i) {
-		targets[i][0] = static_cast<float>(axes[i].x);
-		targets[i][1] = static_cast<float>(axes[i].y);
-		targets[i][2] = static_cast<float>(axes[i].z);
+	const Vector3 axes[3] = { basis.get_column(1), basis.get_column(0), -basis.get_column(2) };
+	float *targets[3] = { in.camera_up, in.camera_right, in.camera_forward };
+	for (int i = 0; i < 3; ++i) {
+		const float axis[3] = { static_cast<float>(axes[i].x), static_cast<float>(axes[i].y), static_cast<float>(axes[i].z) };
+		upscale::normalized_axis(axis, targets[i]);
 	}
-	in.camera_near = static_cast<float>(projection.get_z_near());
-	in.camera_far = static_cast<float>(projection.get_z_far());
-	in.camera_aspect = static_cast<float>(projection.get_aspect());
-	in.camera_fov_y = static_cast<float>(Math::deg_to_rad(Projection::get_fovy(projection.get_fov(), static_cast<real_t>(1.0 / projection.get_aspect()))));
-	in.orthographic = projection.is_orthogonal();
+	// Near, far, field of view and aspect. `projection` is Godot's depth-corrected matrix (reverse Z in
+	// 0..1, Y flipped), for which Projection::get_z_near() / get_z_far() / get_aspect() / get_fov()
+	// return nonsense (a negative near, far = near, a negative aspect): upscale/camera_constants.h.
+	// DLSS Super Resolution ignores these values; DLSS Frame Generation uses them.
+	float columns[4][4];
+	for (int c = 0; c < 4; ++c) {
+		for (int r = 0; r < 4; ++r) {
+			columns[c][r] = static_cast<float>(projection.columns[c][r]);
+		}
+	}
+	const upscale::CameraConstants constants = upscale::camera_constants(columns);
+	in.camera_near = constants.z_near;
+	in.camera_far = constants.z_far;
+	in.camera_aspect = constants.aspect;
+	in.camera_fov_y = constants.fov_y;
+	in.orthographic = constants.orthographic;
 	dlss_recorder_.set_job(job, in);
 }
 
@@ -792,9 +1034,14 @@ void Upscaler::dispatch_reference(RenderSceneBuffersRD *rb, RenderSceneData *sce
 	const Vector2i internal = rb->get_internal_size();
 	const Vector2i target = rb->get_target_size();
 	if (!color.is_valid() || !depth.is_valid() || !rb->get_velocity_texture().is_valid() || !output.is_valid()) {
-		set_error("render buffers lack colour, depth, velocity or color_upscaled");
+		// Nothing can be written this frame. For a frame or two that may be a transition; when it stays,
+		// it is a failure and the viewport goes back to Godot.
+		if (++missing_buffer_frames_ >= MISSING_BUFFER_FRAMES) {
+			fail("render buffers lack colour, depth, velocity or color_upscaled");
+		}
 		return;
 	}
+	missing_buffer_frames_ = 0;
 
 	// History ping-pong at target size.
 	if (view.history_size != target || !view.history[0].is_valid()) {
@@ -988,6 +1235,10 @@ void Upscaler::dispatch_reference(RenderSceneBuffersRD *rb, RenderSceneData *sce
 	stats_.render_height = internal.y;
 	stats_.target_width = target.x;
 	stats_.target_height = target.y;
+	// For update(): the sizes first, then the count that tells it a frame was upscaled.
+	render_size_packed_.store(pack_size(internal), std::memory_order_relaxed);
+	target_size_packed_.store(pack_size(target), std::memory_order_relaxed);
+	upscaled_frames_.fetch_add(1, std::memory_order_release);
 }
 
 // Debug builds: for N frames (GODOT_LATENCY_UPSCALING_TEST_READBACK_FRAMES=N or

@@ -12,6 +12,10 @@ load the release DLL. A zip with only one of them does not load in the other set
     python tools/package.py               # -> dist/godot-latency-upscaling-v<version>.zip
     python tools/package.py --skip-build   # use the binaries already in bin/
 
+Before anything is built or packed the version is checked: LU_VERSION in src/core/version.h must be
+the version in addons/latency_upscaling/plugin.cfg (version="<version>") and in the addon README (a
+line "Version: <version>"), and CHANGELOG.md must have a "## [<version>]" heading.
+
 GitHub's "Download ZIP" (git archive) is NOT installable: it has no binaries (they are build
 outputs). Releases come from this script; tests/run_package.py installs the zip into a fresh
 project and checks the editor, a game run from it, and a debug and a release export.
@@ -19,6 +23,7 @@ Ends "package: <zip> (<n> files, <size>)".
 """
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import zipfile
@@ -53,6 +58,27 @@ def addon_files() -> list[Path]:
     return keep
 
 
+def version_problems(version: str = VERSION, root: Path = ROOT) -> list[str]:
+    """Why this tree must not be released as `version` ([] when it is consistent): the plugin's and
+    the addon README's version are LU_VERSION and the changelog has an entry for it."""
+    addon = root / "addons" / "latency_upscaling"
+    problems = []
+    checks = [
+        (addon / "plugin.cfg", r'^version="([^"]*)"\s*$', 'version="<version>"'),
+        (addon / "README.md", r"^Version: (\S+)\s*$", '"Version: <version>"'),
+    ]
+    for path, pattern, form in checks:
+        name = path.relative_to(root).as_posix()
+        found = re.search(pattern, path.read_text(encoding="utf-8"), re.MULTILINE)
+        if not found:
+            problems.append(f"{name} has no line {form}")
+        elif found.group(1) != version:
+            problems.append(f"{name} says {found.group(1)}, src/core/version.h says {version}")
+    if not re.search(rf"^## \[{re.escape(version)}\]", (root / "CHANGELOG.md").read_text(encoding="utf-8"), re.MULTILINE):
+        problems.append(f"CHANGELOG.md has no heading ## [{version}]")
+    return problems
+
+
 def build() -> bool:
     proc = subprocess.run([sys.executable, str(ROOT / "tools" / "build.py"), "debug", "release", "-j", "2"],
                           cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -64,6 +90,13 @@ def build() -> bool:
 
 
 def main(argv: list[str]) -> int:
+    problems = version_problems()
+    if problems:
+        print(f"not packaged: the version is not {VERSION} everywhere")
+        for problem in problems:
+            print("  " + problem)
+        return 1
+
     if "--skip-build" not in argv and not build():
         return 1
 

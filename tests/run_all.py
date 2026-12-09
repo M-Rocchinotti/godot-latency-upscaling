@@ -19,6 +19,14 @@ Suites (headed ones open a window: a swapchain is needed for Reflex):
                               Godot's UBO, image quality and conventions, velocity, motion
   upscaler (native)           the same, recorded natively into Godot's command buffer by the
                               layer's marker interception; equals Godot's own recording bit for bit
+  upscaler (lifecycle)        takeover and give-back of the root viewport with the reference
+                              upscaler: the size queries and *_changed signals, no 3D camera, a
+                              scaling change by the game, give-back to a project that uses FSR2, Auto
+                              across a resize (tests/upscaler_lifecycle_run.gd)
+  upscaler (pipeline failure) the same run with the pipeline forced to fail: the failure is
+                              reported and the viewport is given back with a live image
+  frame-rate limit without ... reflex/fps_limit holds without a Reflex device (the extension hidden),
+                              and is not applied with the addon disabled (tests/fps_limit_run.gd)
   rtx harness                 tools/rtx_remote.py's preflight returns and logs only the GPU load and
                               two yes/no answers (tests/test_rtx_remote.py)
   nvidia runtime              fetching the NVIDIA runtime: tools/fetch_nvidia_sdk.py and the editor
@@ -105,6 +113,14 @@ ALLOWED_SKIPS = {
         "Godot 4.7.2 crashes (signal 11 in the driver) when a second native window is used under the separate "
         "render thread, with the addon disabled too; the same check runs in the default thread model and as a "
         "unit test (ll2_other_windows_swapchains_pass_through)",
+    "upscaler (lifecycle): Auto across a resize":
+        "Auto only upscales at an output of 1920x1080 or more, and the display of the reference machine is "
+        "1024x768, so no window can reach that size; the decision itself (which size counts after a resize, "
+        "Auto below 1920x1080) is unit-tested (test_quality.cpp)",
+    "upscaler (lifecycle): Auto with a stretched viewport":
+        "needs a window of 1920x1080 or more around a smaller stretched viewport, and the display of the reference "
+        "machine is 1024x768; the decision sequence (one takeover, then off for as long as the window stays) is "
+        "unit-tested (test_quality.cpp, quality_auto_with_a_stretched_viewport_does_not_loop)",
 }
 SKIPPED: list[str] = []
 
@@ -538,6 +554,47 @@ def suite_upscaler() -> bool:
         ok = code == 0 and summary is not None and summary.group(2) == "0" and not problems
         all_ok &= result(f"upscaler ({label})", ok, summary.group(0) if summary else f"exit {code}, no summary",
                          [l for l in out.splitlines() if l.startswith("FAIL")] + problems)
+    # The life cycle around the takeover (tests/upscaler_lifecycle_run.gd): once as it should go, once
+    # with the pipeline forced to fail (debug fault), which provokes the upscaler's own warning.
+    for label, extra_env, expected_warnings in (
+        ("lifecycle", {}, []),
+        ("pipeline failure", {"GODOT_LATENCY_UPSCALING_TEST_FAULT": "upscaler_pipeline"},
+         [r"upscaler: reference upscaler pipeline could not be created"]),
+    ):
+        code, out = godot(["--script", "res://tests/upscaler_lifecycle_run.gd"],
+                          f"test_upscaler_{label.replace(' ', '_')}",
+                          {"GODOT_LATENCY_UPSCALING_TEST_UPSCALER": "reference",
+                           "GODOT_LATENCY_UPSCALING_SETTINGS": "dlss/quality=4", **extra_env}, timeout=300)
+        report_test_skips(f"upscaler ({label})", out)
+        summary = re.search(r"lifecycle run: (\d+) passed, (\d+) failed", out)
+        problems = problems_in(out, expected_warnings)
+        ok = code == 0 and summary is not None and summary.group(2) == "0" and not problems
+        all_ok &= result(f"upscaler ({label})", ok, summary.group(0) if summary else f"exit {code}, no summary",
+                         [l for l in out.splitlines() if l.startswith("FAIL")] + problems)
+    return all_ok
+
+
+def suite_fps_limit_without_reflex() -> bool:
+    """reflex/fps_limit where no Reflex device exists (the extension hidden: any non-NVIDIA GPU or old
+    driver): the addon waits itself, so the limit holds. With the addon disabled nothing is limited."""
+    all_ok = True
+    for label, env, expect, expectation in (
+        ("limit holds", {HIDE: "VK_NV_low_latency2", "GODOT_LATENCY_UPSCALING_SETTINGS": "reflex/fps_limit=30"},
+         lambda r: 30.0 < r["interval_ms"] < 40.0 and not r["reflex_supported"] and r["sleeps"] == 0 and r["fps_limit"] == 30.0,
+         "33.3 ms per frame at a 30 fps limit, no Reflex sleep"),
+        ("addon disabled", {"GODOT_LATENCY_UPSCALING_DISABLE": "1", "GODOT_LATENCY_UPSCALING_SETTINGS": "reflex/fps_limit=30"},
+         lambda r: r["interval_ms"] < 25.0 and not r["hook_installed"],
+         "general/enabled off: the addon does nothing, frames are not limited"),
+    ):
+        code, out = godot(["--script", "res://tests/fps_limit_run.gd"], f"test_fps_limit_{label.replace(' ', '_')}", env)
+        line = next((l for l in out.splitlines() if l.startswith("FPS_LIMIT ")), None)
+        measured = json.loads(line[len("FPS_LIMIT "):]) if line else {}
+        problems = problems_in(out)
+        try:
+            ok = code == 0 and bool(measured) and expect(measured) and not problems
+        except KeyError as missing:
+            ok, problems = False, problems + [f"result lacks {missing}"]
+        all_ok &= result(f"frame-rate limit without Reflex: {label}", ok, f"{expectation}; measured {measured}", problems)
     return all_ok
 
 
@@ -567,6 +624,7 @@ SUITES = [
     ("reflex render thread", suite_reflex_render_thread),
     ("pass-through", suite_pass_through),
     ("upscaler", suite_upscaler),
+    ("frame-rate limit without Reflex", suite_fps_limit_without_reflex),
     ("nvidia runtime", suite_nvidia_runtime),
     ("rtx harness", suite_rtx_harness),
     ("fallback", suite_fallbacks),

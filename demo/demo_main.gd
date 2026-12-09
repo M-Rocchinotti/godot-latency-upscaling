@@ -1,13 +1,21 @@
 extends Node3D
-## Demo of the Latency & Upscaling addon (Phase 1: Reflex).
+## Demo of the Latency & Upscaling addon: NVIDIA Reflex, DLSS and DLSS Frame Generation.
 ##
 ## A moving scene, a mouse-look camera (hold the right mouse button) to feel input latency, and a
 ## "GPU load" control that makes the GPU the bottleneck, which is when Reflex lowers latency.
 ## The panel talks to the LatencyUpscaling singleton; nothing in this project configures the addon.
+## Controls of a feature that cannot run here are disabled and the status below them says why (NVIDIA's
+## UI guidelines); the status follows the singleton's *_changed signals instead of polling.
 
 const GRID := 20
 const SPACING := 2.2
 const MODE_NAMES := ["Off", "On", "On + Boost"]
+## "Off" plus the DLSS_QUALITY_* constants in order (Auto = 0 ... Ultra Performance = 5).
+const DLSS_NAMES := ["Off", "Auto", "DLAA", "Quality", "Balanced", "Performance", "Ultra Performance"]
+const FRAME_GENERATION_NAMES := ["Off", "On"]
+## Multi Frame Generation: the mfg_multiplier values and their names.
+const MULTIPLIERS := [0, 2, 3, 4]
+const MULTIPLIER_NAMES := ["Auto", "2x", "3x", "4x"]
 
 ## Iterations of the full-screen load shader per pixel (0 = no extra GPU load).
 @export_range(0, 6000, 50) var gpu_load := 0:
@@ -24,6 +32,9 @@ var _yaw := 0.0
 var _pitch := -0.35
 var _status_label: Label
 var _mode_button: OptionButton
+var _dlss_button: OptionButton
+var _fg_button: OptionButton
+var _multiplier_button: OptionButton
 var _dlss: Object
 
 
@@ -164,22 +175,26 @@ func _build_panel() -> void:
 	panel.add_child(column)
 
 	var title := Label.new()
-	title.text = "NVIDIA Reflex demo"
+	title.text = "NVIDIA Reflex and DLSS demo"
 	title.add_theme_font_size_override("font_size", 17)
 	column.add_child(title)
 
 	_mode_button = OptionButton.new()
-	for name in MODE_NAMES:
-		_mode_button.add_item("Reflex Low Latency: %s" % name)
+	for mode_name: String in MODE_NAMES:
+		_mode_button.add_item("Reflex Low Latency: %s" % mode_name)
 	_mode_button.item_selected.connect(func(index: int) -> void:
 		if _dlss != null:
 			_dlss.reflex_mode = index)
 	column.add_child(_mode_button)
 
-	column.add_child(_labeled_slider("Frame-rate limit (0 = none)", 0, 240, 0,
-			func(v: float) -> void:
-				if _dlss != null:
-					_dlss.reflex_fps_limit = 0.0 if v < 10.0 else v))
+	# The limit the Reflex sleep enforces: 0 = none, else 10 fps or more (the addon raises 1..9 to 10).
+	var set_limit := func(v: float) -> void:
+		if _dlss != null:
+			_dlss.reflex_fps_limit = _applied_fps_limit(v)
+	var limit_text := func(v: float) -> String:
+		return "none" if v <= 0.0 else "%d fps" % int(_applied_fps_limit(v))
+	column.add_child(_labeled_slider("Frame-rate limit", 0, 240, _dlss.reflex_fps_limit if _dlss != null else 0.0,
+			set_limit, limit_text))
 	column.add_child(_labeled_slider("GPU load", 0, 6000, gpu_load, func(v: float) -> void: gpu_load = int(v)))
 
 	var vsync := CheckButton.new()
@@ -196,6 +211,33 @@ func _build_panel() -> void:
 			_dlss.overlay_visible = on)
 	column.add_child(overlay)
 
+	# NVIDIA DLSS: Off, or one of the quality modes (dlss_enabled + dlss_quality).
+	_dlss_button = OptionButton.new()
+	for dlss_name: String in DLSS_NAMES:
+		_dlss_button.add_item("NVIDIA DLSS: %s" % dlss_name)
+	_dlss_button.item_selected.connect(func(index: int) -> void:
+		if _dlss != null:
+			_dlss.dlss_enabled = index > 0
+			if index > 0:
+				_dlss.dlss_quality = index - 1)
+	column.add_child(_dlss_button)
+
+	_fg_button = OptionButton.new()
+	for fg_name: String in FRAME_GENERATION_NAMES:
+		_fg_button.add_item("NVIDIA DLSS Frame Generation: %s" % fg_name)
+	_fg_button.item_selected.connect(func(index: int) -> void:
+		if _dlss != null:
+			_dlss.frame_generation = index)
+	column.add_child(_fg_button)
+
+	_multiplier_button = OptionButton.new()
+	for multiplier_name: String in MULTIPLIER_NAMES:
+		_multiplier_button.add_item("Frame Generation multiplier: %s" % multiplier_name)
+	_multiplier_button.item_selected.connect(func(index: int) -> void:
+		if _dlss != null:
+			_dlss.mfg_multiplier = MULTIPLIERS[index])
+	column.add_child(_multiplier_button)
+
 	_status_label = Label.new()
 	_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_status_label.custom_minimum_size = Vector2(290, 0)
@@ -208,25 +250,58 @@ func _build_panel() -> void:
 	column.add_child(hint)
 
 	if _dlss == null:
-		_mode_button.disabled = true
-		overlay.disabled = true
+		for control: BaseButton in [_mode_button, overlay, _dlss_button, _fg_button, _multiplier_button]:
+			control.disabled = true
 		_status_label.text = "The Latency & Upscaling addon is not loaded."
-	else:
-		_mode_button.select(_dlss.reflex_mode)
-		overlay.button_pressed = _dlss.overlay_visible
-		# NVIDIA's UI guideline: Reflex controls are disabled when Reflex is unavailable.
-		_mode_button.disabled = not _dlss.is_reflex_supported()
-		_status_label.text = _dlss.get_reflex_status()
-		var timer := Timer.new()
-		timer.wait_time = 0.5
-		timer.autostart = true
-		timer.timeout.connect(func() -> void:
-			_mode_button.disabled = not _dlss.is_reflex_supported()
-			_status_label.text = "Reflex: %s" % _dlss.get_reflex_status())
-		add_child(timer)
+		return
+	_mode_button.select(_dlss.reflex_mode)
+	overlay.button_pressed = _dlss.overlay_visible
+	_dlss_button.select(_dlss.dlss_quality + 1 if _dlss.dlss_enabled else 0)
+	_fg_button.select(_dlss.frame_generation)
+	_multiplier_button.select(maxi(MULTIPLIERS.find(_dlss.mfg_multiplier), 0))
+	# The status and what is available change with the swapchain, the window size, the camera, VSync:
+	# the singleton says when (once per change, not per frame).
+	_dlss.reflex_status_changed.connect(func(_status: String) -> void: _refresh_status())
+	_dlss.dlss_status_changed.connect(func(_active: bool, _status: String) -> void: _refresh_status())
+	_dlss.frame_generation_status_changed.connect(func(_active: bool, _status: String) -> void: _refresh_status())
+	_dlss.render_size_changed.connect(func(_render: Vector2i, _target: Vector2i) -> void: _refresh_status())
+	_refresh_status()
 
 
-func _labeled_slider(text: String, min_value: float, max_value: float, value: float, on_change: Callable) -> Control:
+## The limit the slider value stands for: the addon accepts 0 (none) or 10 and more, and raises 1..9 to 10.
+static func _applied_fps_limit(value: float) -> float:
+	return 0.0 if value <= 0.0 else maxf(value, 10.0)
+
+
+## NVIDIA's UI guideline: the controls of a feature that is unavailable are disabled, and the status
+## says why.
+func _refresh_status() -> void:
+	_mode_button.disabled = not _dlss.is_reflex_supported()
+	_dlss_button.disabled = not _dlss.is_dlss_supported()
+	# Frame Generation can be switched on when the hardware can run it and this run loaded it at startup.
+	var fg: Dictionary = _dlss.get_status()["upscaling"]["frame_generation"]
+	var fg_available: bool = fg.get("available", false)
+	var max_multiplier: int = _dlss.get_max_frame_generation_multiplier()
+	_fg_button.disabled = not fg_available
+	_multiplier_button.disabled = not fg_available or max_multiplier < 3 # 2x is all there is without Multi Frame Generation
+	for i in MULTIPLIERS.size():
+		_multiplier_button.set_item_disabled(i, MULTIPLIERS[i] > max_multiplier)
+	var lines := PackedStringArray([
+		"Reflex: %s" % _dlss.get_reflex_status(),
+		"DLSS: %s" % _dlss.get_dlss_status(),
+		"Frame Generation: %s" % _dlss.get_frame_generation_status(),
+	])
+	var render: Vector2i = _dlss.get_render_size()
+	if render != Vector2i.ZERO:
+		var target: Vector2i = _dlss.get_target_size()
+		lines.append("Render size: %dx%d -> %dx%d (%d %%)" % [render.x, render.y, target.x, target.y,
+				roundi(_dlss.get_render_scale() * 100.0)])
+	_status_label.text = "\n".join(lines)
+
+
+## A slider with its value in the label. `format` (optional) turns the value into the label's text.
+func _labeled_slider(text: String, min_value: float, max_value: float, value: float, on_change: Callable,
+		format: Callable = Callable()) -> Control:
 	var box := VBoxContainer.new()
 	var label := Label.new()
 	box.add_child(label)
@@ -235,11 +310,13 @@ func _labeled_slider(text: String, min_value: float, max_value: float, value: fl
 	slider.max_value = max_value
 	slider.step = 10 if max_value > 1000 else 1
 	slider.value = value
+	var describe := func(v: float) -> String:
+		return "%s: %s" % [text, format.call(v) if format.is_valid() else str(int(v))]
 	var update := func(v: float) -> void:
-		label.text = "%s: %d" % [text, int(v)]
+		label.text = describe.call(v)
 		on_change.call(v)
 	slider.value_changed.connect(update)
-	label.text = "%s: %d" % [text, int(value)]
+	label.text = describe.call(slider.value)
 	box.add_child(slider)
 	return box
 

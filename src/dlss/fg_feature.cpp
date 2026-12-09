@@ -1,5 +1,8 @@
 #include "dlss/fg_feature.h"
 
+#include <sl.h>
+#include <sl_dlss_g.h>
+
 #include <cctype>
 #include <cstdio>
 #include <string>
@@ -54,6 +57,12 @@ NvArchitecture classify_nvidia_architecture(uint32_t vendor_id, const std::strin
 	if (lower.find("ada") != std::string::npos) {
 		return NvArchitecture::Ada;
 	}
+	// Quadro cards predate Ada, and "Quadro RTX 4000" / "Quadro RTX 5000" (Turing) would otherwise be
+	// read as RTX 40xx / 50xx by the number rules below. Ada and Blackwell workstation cards are
+	// called "RTX ... Ada Generation" / "RTX PRO ... Blackwell", without "Quadro".
+	if (lower.find("quadro") != std::string::npos) {
+		return NvArchitecture::PreAda;
+	}
 	// GeForce RTX consumer numbering.
 	const int rtx = model_number_after(lower, "rtx");
 	if (rtx > 0) {
@@ -73,6 +82,20 @@ NvArchitecture classify_nvidia_architecture(uint32_t vendor_id, const std::strin
 		return NvArchitecture::PreAda;
 	}
 	return NvArchitecture::Unknown; // an NVIDIA name we cannot place: conservative
+}
+
+const char *nv_architecture_name(NvArchitecture architecture) {
+	switch (architecture) {
+		case NvArchitecture::Unknown:
+			return "unknown";
+		case NvArchitecture::PreAda:
+			return "pre-Ada";
+		case NvArchitecture::Ada:
+			return "Ada";
+		case NvArchitecture::Blackwell:
+			return "Blackwell";
+	}
+	return "unknown";
 }
 
 int max_multiplier_for(NvArchitecture architecture) {
@@ -107,12 +130,15 @@ uint32_t fg_num_frames_to_generate(int mfg_multiplier, uint32_t num_frames_to_ge
 	return frames > 0 ? frames : 1; // at least one generated frame when Frame Generation is on
 }
 
-FgAvailability fg_availability(bool supported, bool fg_mode_on, bool sr_active, bool vsync_on) {
-	if (!supported) {
+FgAvailability fg_availability(bool available, bool fg_mode_on, bool sr_active, bool vsync_on, bool separate_render_thread) {
+	if (!available) {
 		return FgAvailability::Unavailable;
 	}
 	if (!fg_mode_on) {
 		return FgAvailability::Off;
+	}
+	if (separate_render_thread) {
+		return FgAvailability::NeedsDefaultThreadModel;
 	}
 	if (!sr_active) {
 		return FgAvailability::NeedsUpscaler;
@@ -121,6 +147,79 @@ FgAvailability fg_availability(bool supported, bool fg_mode_on, bool sr_active, 
 		return FgAvailability::NeedsVSyncOff;
 	}
 	return FgAvailability::Driving;
+}
+
+bool fg_off_needed(bool last_sent_on, bool request_on) {
+	return last_sent_on && !request_on;
+}
+
+std::string fg_runtime_status_text(uint32_t status_bits, uint32_t min_width_or_height) {
+	std::string text;
+	auto add = [&text](const std::string &part) {
+		text += (text.empty() ? "" : "; ") + part;
+	};
+	uint32_t rest = status_bits;
+	auto take = [&rest](sl::DLSSGStatus bit) {
+		const uint32_t mask = static_cast<uint32_t>(bit);
+		const bool set = (rest & mask) != 0;
+		rest &= ~mask;
+		return set;
+	};
+	if (take(sl::DLSSGStatus::eFailReflexNotDetectedAtRuntime)) {
+		add("Reflex is not active");
+	}
+	if (take(sl::DLSSGStatus::eFailResolutionTooLow)) {
+		char buffer[128];
+		if (min_width_or_height > 0) {
+			std::snprintf(buffer, sizeof(buffer), "the output resolution is too low (Frame Generation needs at least %u pixels in width and height)",
+					min_width_or_height);
+		} else {
+			std::snprintf(buffer, sizeof(buffer), "the output resolution is too low");
+		}
+		add(buffer);
+	}
+	if (take(sl::DLSSGStatus::eFailHDRFormatNotSupported)) {
+		add("the swap-chain format is not supported");
+	}
+	if (take(sl::DLSSGStatus::eFailCommonConstantsInvalid)) {
+		add("the camera constants of the frame are invalid");
+	}
+	if (take(sl::DLSSGStatus::eFailGetCurrentBackBufferIndexNotCalled)) {
+		add("the back-buffer index was not queried (a Direct3D requirement)");
+	}
+	if (rest != 0) {
+		char buffer[80];
+		std::snprintf(buffer, sizeof(buffer), "Frame Generation reported a problem (status 0x%X)", rest);
+		add(buffer);
+	}
+	return text;
+}
+
+std::string fg_startup_block_reason(const FgStartup &startup) {
+	if (!startup.fg_enabled) {
+		return "Frame Generation was not enabled when the game started (set latency_upscaling/fg/enabled and "
+			   "latency_upscaling/fg/mode in the Project Settings: the runtime is only loaded at startup)";
+	}
+	if (!startup.fg_mode_on) {
+		return "latency_upscaling/fg/mode was Off when the game started (Frame Generation's runtime is only loaded at "
+			   "startup: start with the mode On)";
+	}
+	if (!startup.dlss_enabled) {
+		return "DLSS was disabled when the game started (Frame Generation runs on the DLSS Super Resolution path: "
+			   "start with latency_upscaling/dlss/enabled on)";
+	}
+	if (!startup.forward_plus) {
+		return "Frame Generation needs the Forward+ renderer on Vulkan with a window";
+	}
+	if (!startup.missing_files.empty()) {
+		std::string missing;
+		for (const std::string &name : startup.missing_files) {
+			missing += (missing.empty() ? "" : ", ") + name;
+		}
+		return "the NVIDIA Frame Generation runtime files are missing: " + missing +
+				(startup.runtime_dir.empty() ? std::string() : " (looked in " + startup.runtime_dir + ")");
+	}
+	return std::string();
 }
 
 FgUiRecomposition fg_ui_recomposition(bool fg_driving, bool hud_less_valid, bool ui_valid) {
@@ -180,6 +279,16 @@ void FgFeature::configure(const FgCaps &caps) {
 	caps_ = caps;
 }
 
+void FgFeature::set_startup_block(const std::string &reason) {
+	std::lock_guard<std::mutex> lock(mutex_);
+	startup_block_ = reason;
+}
+
+FgCaps FgFeature::caps() const {
+	std::lock_guard<std::mutex> lock(mutex_);
+	return caps_;
+}
+
 void FgFeature::set_runtime_max_multiplier(int multiplier) {
 	std::lock_guard<std::mutex> lock(mutex_);
 	runtime_max_multiplier_ = multiplier > 0 ? multiplier : 0;
@@ -190,8 +299,9 @@ FgStatus FgFeature::status() const {
 	FgStatus s;
 	const std::string reason = check_frame_generation(caps_);
 	s.supported = reason.empty();
-	s.active = false; // no Frame Generation runtime is loaded before milestone H5 / the RTX milestones
-	s.reason = s.supported ? std::string("Frame Generation is not yet available in this version") : reason;
+	s.available = s.supported && startup_block_.empty();
+	s.active = false; // the live state is the DLSS backend's (UpscalerProvider::frame_generation_runtime)
+	s.reason = s.supported ? startup_block_ : reason;
 	if (!s.supported) {
 		s.max_multiplier = 1; // no Frame Generation (unchanged on the dev box: unavailable -> 1)
 	} else if (runtime_max_multiplier_ > 0) {

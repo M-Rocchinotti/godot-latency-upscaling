@@ -41,6 +41,7 @@ func _run() -> void:
 	await _test_fps_limit()
 	await _test_swapchain_recreation()
 	await _test_minimized_window()
+	await _test_fps_limit_without_the_reflex_sleep()
 	await _test_local_rendering_device()
 	await _test_second_window()
 	await _test_overlay()
@@ -165,6 +166,20 @@ func _test_timings_are_plausible() -> void:
 	var latency: float = stats["sim_start_to_gpu_end_ms"]
 	_check("simulation-to-GPU-end latency plausible", latency > 0.05 and latency < 500.0, "%.3f ms" % latency)
 	_check("GPU render time plausible", stats["gpu_render_ms"] > 0.0 and stats["gpu_render_ms"] < 500.0, "%.3f ms" % stats["gpu_render_ms"])
+	# The distribution of the headline number, over the same frames as its mean.
+	var median: float = stats.get("sim_start_to_gpu_end_median_ms", -1.0)
+	var p95: float = stats.get("sim_start_to_gpu_end_p95_ms", -1.0)
+	var worst: float = stats.get("sim_start_to_gpu_end_max_ms", -1.0)
+	_check("latency median, 95th percentile and maximum are ordered", median > 0.0 and median <= p95 and p95 <= worst and worst < 500.0,
+			"median %.3f, p95 %.3f, max %.3f ms" % [median, p95, worst])
+	_check("the mean lies between the smallest possible value and the maximum", latency <= worst + 0.001, "%.3f vs max %.3f" % [latency, worst])
+	_check("present end -> GPU start and the interval pairs are reported",
+			stats.get("present_end_to_gpu_start_ms", -1.0) >= 0.0 and stats.get("frame_interval_pairs", -1) >= 20,
+			"%s ms, %s pairs" % [stats.get("present_end_to_gpu_start_ms"), stats.get("frame_interval_pairs")])
+	var counters := _counters()
+	_check("the sleep counters of the latency stats are the device's",
+			stats.get("sleeps", -1) > 0 and stats["sleeps"] <= counters["sleeps"] + 2 and stats.get("sleep_timeouts", -1) == counters["sleep_timeouts"]
+			and stats.get("sleeps_skipped", -1) >= 0, "%s sleeps, %s skipped, %s timeouts" % [stats.get("sleeps"), stats.get("sleeps_skipped"), stats.get("sleep_timeouts")])
 
 
 func _test_mode_switching() -> void:
@@ -172,7 +187,8 @@ func _test_mode_switching() -> void:
 		_dlss.reflex_mode = mode
 		await _frames(10)
 		var reflex: Dictionary = _dlss.get_status()["reflex"]
-		_check("mode %d applied" % mode, _dlss.reflex_mode == mode and reflex["mode"] == mode and reflex["sleep_mode_error"] == "",
+		_check("mode %d applied" % mode, _dlss.reflex_mode == mode and reflex["mode"] == mode and reflex["sleep_mode_error"] == ""
+				and reflex.get("requested_mode", -1) == mode and reflex.get("mode_raised_for_frame_generation", true) == false,
 				str(reflex))
 		_check("still active in mode %d" % mode, _dlss.is_reflex_active(), _dlss.get_reflex_status())
 	var before: int = _dlss.reflex_mode
@@ -207,7 +223,12 @@ func _test_fps_limit() -> void:
 	var sleep_ms: float = _dlss.get_latency_stats()["reflex_sleep_ms"]
 	_check("reported Reflex sleep covers the capped wait", sleep_ms > 10.0, "%.1f ms" % sleep_ms)
 	_dlss.reflex_fps_limit = 0.0
-	_dlss.reflex_fps_limit = 5.0 # rejected: below 10 fps
+	_dlss.reflex_fps_limit = 5.0 # below the lowest limit: raised to it (the property offers the range from 0)
+	_check("a frame-rate limit between 0 and 10 is raised to 10", _dlss.reflex_fps_limit == 10.0, "%s" % _dlss.reflex_fps_limit)
+	_dlss.reflex_fps_limit = 59.94
+	_check("fractional frame-rate limits are accepted", is_equal_approx(_dlss.reflex_fps_limit, 59.94), "%s" % _dlss.reflex_fps_limit)
+	_dlss.reflex_fps_limit = 0.0
+	_dlss.reflex_fps_limit = 2000.0 # rejected with an error message (expected in the log)
 	_check("invalid frame-rate limit rejected", _dlss.reflex_fps_limit == 0.0)
 	await _frames(10)
 
@@ -247,6 +268,28 @@ func _test_minimized_window() -> void:
 	var sleeps: int = after["sleeps"]
 	await _frames(10)
 	_check("frames present and sleep again after restoring", _counters()["presents_stamped"] > presents and _counters()["sleeps"] > sleeps)
+
+
+func _test_fps_limit_without_the_reflex_sleep() -> void:
+	# A minimised window presents nothing, so the Reflex sleep (which enforces reflex_fps_limit) is
+	# skipped. The limit must hold all the same: the addon asks for it in place of Engine.max_fps.
+	_dlss.reflex_fps_limit = 30.0
+	DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_MINIMIZED)
+	await _frames(10)
+	var before := _counters()
+	var start := Time.get_ticks_usec()
+	await _frames(20)
+	var interval_ms := (Time.get_ticks_usec() - start) / 20000.0
+	var after := _counters()
+	DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
+	_dlss.reflex_fps_limit = 0.0
+	await _frames(30)
+	var skipped: int = after["sleeps_skipped"] - before["sleeps_skipped"]
+	var slept: int = after["sleeps"] - before["sleeps"]
+	_check("the frame-rate limit holds in frames without a Reflex sleep (minimised window)",
+			skipped >= 15 and slept <= 2 and interval_ms > 30.0 and interval_ms < 40.0,
+			"%.2f ms per frame at a 30 fps limit; %d sleeps skipped, %d run" % [interval_ms, skipped, slept])
+	_check("frames present and sleep again after the limited minimise", _counters()["sleeps"] > after["sleeps"])
 
 
 func _test_local_rendering_device() -> void:

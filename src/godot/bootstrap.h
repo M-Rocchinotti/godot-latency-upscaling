@@ -61,6 +61,8 @@ inline constexpr const char *ENV_TEST_FORCE_STREAMLINE = "GODOT_LATENCY_UPSCALIN
 inline constexpr const char *ENV_TEST_RUNTIME_DIR = "GODOT_LATENCY_UPSCALING_TEST_RUNTIME_DIR"; // another runtime folder
 
 inline constexpr const char *PROJECT_SETTING_PREFIX = "latency_upscaling/";
+// Why DLSS is unavailable with the Mobile renderer (the upscaler slot it takes over is Forward+'s).
+inline constexpr const char *DLSS_NEEDS_FORWARD_PLUS = "DLSS needs the Forward+ renderer";
 // A string project setting, outside the numeric settings of core/settings.h.
 inline constexpr const char *PROJECT_ID_SETTING = "latency_upscaling/dlss/project_id";
 

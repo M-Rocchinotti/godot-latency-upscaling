@@ -9,14 +9,20 @@ extends ConfirmationDialog
 ## licence text is verified, the developer ticks the acceptance box and presses Download; the
 ## Download button stays disabled until then. The archive's size is shown up front, and the
 ## developer picks the folder it is downloaded to (default: next to the runtime's folder, as
-## tools/fetch_nvidia_sdk.py does; it is deleted after the install). Built from plain editor
-## controls so it follows the editor's theme.
+## tools/fetch_nvidia_sdk.py does; it is deleted after the install). Cancelling or closing the
+## dialog stops a running download and removes what was downloaded; licence texts that could not be
+## loaded are fetched again the next time the dialog opens. Built from plain editor controls so it
+## follows the editor's theme.
 
 signal finished(ok: bool, message: String)
 
 const Runtime := preload("res://addons/latency_upscaling/nvidia_runtime.gd")
 const USER_AGENT := "godot-latency-upscaling"
 const SPACE_MARGIN := 64 * 1024 * 1024 # bytes kept free beyond the archive and the installed files
+## Seconds a licence text or the release lookup may take. The archive download has no total limit
+## (its duration depends on the connection); cancelling the dialog stops it.
+const REQUEST_TIMEOUT := 30.0
+const WORK_FOLDER := ".lu_nvidia_download"
 
 ## Tests: use this local zip instead of downloading the release, and this text (counted as verified)
 ## instead of fetching the licences. Empty: the real sources.
@@ -44,6 +50,9 @@ var _licence_views: Array[TextEdit] = []
 var _licence_notes: Array[Label] = []
 var _verified: Array[bool] = []
 var _busy := false
+var _cancelled := false # the developer cancelled the running download
+var _loading_licences := false
+var _work_dir := "" # the folder of the running download ("" when none)
 
 
 func _init() -> void:
@@ -133,6 +142,9 @@ func _init() -> void:
 
 	get_ok_button().text = "Download"
 	confirmed.connect(_on_download)
+	about_to_popup.connect(_on_about_to_popup)
+	canceled.connect(_cancel_download)
+	close_requested.connect(_cancel_download)
 
 
 func _ready() -> void:
@@ -142,6 +154,23 @@ func _ready() -> void:
 		_folder.text = ProjectSettings.globalize_path(_target()).get_base_dir()
 	_update_buttons()
 	_load_licence_texts.call_deferred()
+
+
+# Leaving the tree (the plugin was disabled, the editor closes): nothing keeps downloading and
+# nothing is left behind, even where the waiting download cannot resume any more.
+func _exit_tree() -> void:
+	_cancel_download()
+	if _work_dir != "":
+		_remove_download(_work_dir)
+		_work_dir = ""
+	_busy = false
+
+
+# The dialog is reused for the whole editor session: texts that could not be loaded (no network
+# then) are fetched again each time it opens.
+func _on_about_to_popup() -> void:
+	if not licences_verified():
+		_load_licence_texts()
 
 
 ## The licences the developer accepts (those nvidia_runtime.json marks "required").
@@ -194,16 +223,24 @@ static func _megabytes(bytes: int) -> String:
 
 # --- licences -------------------------------------------------------------------------------
 
+# Loads the texts that are not verified yet (all of them the first time).
 func _load_licence_texts() -> void:
+	if _loading_licences:
+		return
+	_loading_licences = true
 	var licences: Array = _manifest.get("licences", [])
 	var pinned := pinned_override if not pinned_override.is_empty() else Runtime.lock()
 	for i in licences.size():
+		if _verified[i]:
+			continue
 		if licence_text_override != "":
 			_licence_views[i].text = licence_text_override
 			_licence_notes[i].text = "Test text (not fetched)."
 			_verified[i] = true
 			continue
 		var url := licence_url_overrides[i] if i < licence_url_overrides.size() else str(licences[i]["text"])
+		_licence_views[i].text = "Loading %s of %s %s ..." % [licences[i].get("file", ""), _manifest.get("repository", ""), _manifest.get("tag", "")]
+		_licence_notes[i].text = ""
 		var result := await _http_get(url)
 		if not result["ok"]:
 			_licence_views[i].text = "The licence text could not be loaded (%s)." % result["error"]
@@ -220,6 +257,7 @@ func _load_licence_texts() -> void:
 				licences[i]["file"], _manifest.get("asset", ""), _manifest.get("repository", ""), _manifest.get("tag", ""),
 				str(_manifest.get("commit", "")).left(12), Runtime.LOCK_PATH.get_file()]
 		_verified[i] = true
+	_loading_licences = false
 	_update_buttons()
 
 
@@ -229,9 +267,11 @@ func _on_download() -> void:
 	if _busy or not _accept.button_pressed or not licences_verified():
 		return # the button is disabled then; never download without the acceptance
 	_busy = true
+	_cancelled = false
 	_update_buttons()
 	var message := await _download_and_install()
 	_busy = false
+	_work_dir = ""
 	_update_buttons()
 	_progress.visible = false
 	var ok := message == ""
@@ -256,9 +296,10 @@ func _acceptance() -> Dictionary:
 
 func _download_and_install() -> String:
 	var zip_path := source_zip_override
+	var zip_sha := "" # the archive's SHA-256 once computed: it is hashed once, not per check
 	var work_dir := ""
 	if zip_path == "":
-		work_dir = _folder.text.strip_edges().path_join(".lu_nvidia_download")
+		work_dir = _folder.text.strip_edges().path_join(WORK_FOLDER)
 		var parent := DirAccess.open(_folder.text.strip_edges())
 		if parent == null:
 			return "the download folder %s does not exist" % _folder.text
@@ -268,6 +309,8 @@ func _download_and_install() -> String:
 		var release := await _http_get(api, ["Accept: application/vnd.github+json"])
 		if not release["ok"]:
 			return "the release could not be looked up (%s)" % release["error"]
+		if _cancelled:
+			return "the download was cancelled"
 		var parsed: Variant = JSON.parse_string((release["body"] as PackedByteArray).get_string_from_utf8())
 		var asset := {}
 		if parsed is Dictionary:
@@ -280,32 +323,61 @@ func _download_and_install() -> String:
 		var needed := int(asset["size"]) + Runtime.installed_size() + SPACE_MARGIN
 		if parent.get_space_left() < needed:
 			return "%s has %s free, the download needs %s" % [_folder.text, _megabytes(parent.get_space_left()), _megabytes(needed)]
+		_remove_download(work_dir) # what an interrupted download (a crash, a closed editor) left behind
 		DirAccess.make_dir_recursive_absolute(work_dir)
+		_work_dir = work_dir
 		zip_path = work_dir.path_join(str(_manifest["asset"]))
 		_set_status("Downloading %s (%s) into %s ..." % [asset["name"], _megabytes(int(asset["size"])), _folder.text])
 		_progress.visible = true
 		var downloaded := await _http_get(str(asset["browser_download_url"]), [], zip_path, int(asset["size"]))
 		var problem := ""
-		if not downloaded["ok"]:
+		if _cancelled:
+			problem = "the download was cancelled"
+		elif not downloaded["ok"]:
 			problem = "the download failed (%s)" % downloaded["error"]
 		elif _file_size(zip_path) != int(asset["size"]):
 			problem = "downloaded %d bytes, the release lists %d" % [_file_size(zip_path), int(asset["size"])]
 		else:
+			_set_status("Verifying %s ..." % asset["name"])
+			await get_tree().process_frame # show the status before the blocking hash
+			zip_sha = Runtime.sha256_file(zip_path)
 			var digest := str(asset.get("digest", ""))
-			if digest.begins_with("sha256:") and digest.substr(7).to_lower() != Runtime.sha256_file(zip_path):
+			if digest.begins_with("sha256:") and digest.substr(7).to_lower() != zip_sha:
 				problem = "the download does not match the release's SHA-256"
+			elif _cancelled:
+				problem = "the download was cancelled"
 		if problem != "":
 			_remove_download(work_dir)
 			return problem
 	_set_status("Installing ...")
-	var message := Runtime.install_from_zip(zip_path, _target(), _accept.button_pressed, _acceptance(),
-			Runtime.lock() if verify_lock else {})
+	_progress.visible = false
+	await get_tree().process_frame # show the status before the blocking install
+	var message := "the download was cancelled"
+	if not _cancelled:
+		message = Runtime.install_from_zip(zip_path, _target(), _accept.button_pressed, _acceptance(),
+				Runtime.lock() if verify_lock else {}, verify_lock, zip_sha)
 	if work_dir != "":
 		_remove_download(work_dir)
 	return message
 
 
+# Cancel, the window's close button, or the dialog leaving the tree: stops the running download.
+# The waiting _download_and_install() then resumes, removes the work folder and reports the
+# cancellation, which resets _busy (_on_download); a stalled download cannot keep the dialog busy.
+func _cancel_download() -> void:
+	if not _busy:
+		return
+	_cancelled = true
+	if _download != null:
+		var http := _download
+		http.cancel_request()
+		# A cancelled HTTPRequest never emits request_completed: resume the waiting _http_get().
+		http.request_completed.emit(HTTPRequest.RESULT_REQUEST_FAILED, 0, PackedStringArray(), PackedByteArray())
+
+
 static func _remove_download(work_dir: String) -> void:
+	if not DirAccess.dir_exists_absolute(work_dir):
+		return
 	for file in DirAccess.get_files_at(work_dir):
 		DirAccess.remove_absolute(work_dir.path_join(file))
 	DirAccess.remove_absolute(work_dir)
@@ -323,6 +395,8 @@ func _http_get(url: String, headers: PackedStringArray = [], download_to: String
 	var http := HTTPRequest.new()
 	http.use_threads = true
 	http.download_file = download_to
+	if download_to == "":
+		http.timeout = REQUEST_TIMEOUT
 	add_child(http)
 	var request_headers := PackedStringArray(["User-Agent: " + USER_AGENT])
 	request_headers.append_array(headers)

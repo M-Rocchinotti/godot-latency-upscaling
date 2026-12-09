@@ -157,9 +157,14 @@ void DeviceCreatePatch::add_queues(const VkDeviceCreateInfo &original, const std
 	// queue, so the two would collide (VUID-...-queueFamilyIndex-02802 / -pQueueCreateInfos-06755).
 	// Dropping the host entry leaves the interposer's as the only one. The dispatch layer remaps the
 	// host's vkGetDeviceQueue for this family so its held handle stays valid.
+	// Only a dedicated optical-flow family is touched: one queue (so the two really would collide) and
+	// no graphics bit (a queue the host renders or presents with is never removed), and only the first
+	// such family the host has a queue in (the remap covers one family).
 	if (drop_optical_flow_queue) {
-		for (uint32_t family = 0; family < families.size(); ++family) {
-			if ((families[family].queueFlags & VK_QUEUE_OPTICAL_FLOW_BIT_NV) == 0) {
+		for (uint32_t family = 0; family < families.size() && dropped_optical_flow_family_ < 0; ++family) {
+			const VkQueueFamilyProperties &properties = families[family];
+			if ((properties.queueFlags & VK_QUEUE_OPTICAL_FLOW_BIT_NV) == 0 || (properties.queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0 ||
+					properties.queueCount != 1) {
 				continue;
 			}
 			for (size_t i = 0; i < queue_infos_.size();) {

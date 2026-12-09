@@ -31,15 +31,30 @@ bool DlssRecorder::record(const vk::MarkerDispatch &dispatch) {
 	if (job == 0 || slot.job != job || provider_ == nullptr || !slot.inputs.color.valid() || !slot.inputs.depth.valid() ||
 			!slot.inputs.velocity.valid() || !slot.inputs.output.valid()) {
 		stats_.missing_job++;
+		reset_owed_ = true;
 		return false;
 	}
 	std::string error;
-	if (!provider_->evaluate(dispatch.command_buffer, slot.inputs, error)) {
+	const bool carried = reset_owed_ && !slot.inputs.reset;
+	bool evaluated = false;
+	if (carried) {
+		EvaluateInputs inputs = slot.inputs;
+		inputs.reset = true;
+		evaluated = provider_->evaluate(dispatch.command_buffer, inputs, error);
+	} else {
+		evaluated = provider_->evaluate(dispatch.command_buffer, slot.inputs, error);
+	}
+	if (!evaluated) {
 		stats_.failed++;
 		stats_.last_error = error;
+		reset_owed_ = true;
 		return false;
 	}
+	reset_owed_ = false;
 	stats_.evaluated++;
+	if (carried) {
+		stats_.carried_resets++;
+	}
 	return true;
 }
 

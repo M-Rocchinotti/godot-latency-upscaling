@@ -14,10 +14,9 @@ const std::vector<std::wstring> &super_resolution_files() {
 	return files;
 }
 
-RuntimeFiles check_runtime_files(const std::wstring &dir) {
-	RuntimeFiles result;
-	result.dir = dir;
-	for (const std::wstring &name : super_resolution_files()) {
+std::vector<std::string> missing_files(const std::wstring &dir, const std::vector<std::wstring> &files) {
+	std::vector<std::string> missing;
+	for (const std::wstring &name : files) {
 		std::wstring path = dir;
 		if (!path.empty() && path.back() != L'\\' && path.back() != L'/') {
 			path += L'\\';
@@ -25,9 +24,16 @@ RuntimeFiles check_runtime_files(const std::wstring &dir) {
 		path += name;
 		const DWORD attributes = GetFileAttributesW(path.c_str());
 		if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-			result.missing.push_back(to_utf8(name));
+			missing.push_back(to_utf8(name));
 		}
 	}
+	return missing;
+}
+
+RuntimeFiles check_runtime_files(const std::wstring &dir) {
+	RuntimeFiles result;
+	result.dir = dir;
+	result.missing = missing_files(dir, super_resolution_files());
 	return result;
 }
 
