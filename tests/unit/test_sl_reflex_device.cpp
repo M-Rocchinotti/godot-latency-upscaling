@@ -106,8 +106,10 @@ TEST(sl_reflex_mode_maps_to_streamline_and_carries_the_fps_cap) {
 	CHECK(g_options[1].mode == sl::ReflexMode::eLowLatencyWithBoost);
 	CHECK_EQ(g_options[1].frame_limit_us, 16667u); // Reflex's own FPS cap
 	CHECK(!device.state().mode_raised_for_frame_generation);
-	// Off is never passed on: this backend only exists while Frame Generation drives Reflex, and
-	// DLSS-G requires Reflex, so low latency is applied. The requested mode stays readable.
+	// While Frame Generation is requested Off is not passed on: DLSS-G requires Reflex, so low latency
+	// is applied. The requested mode stays readable.
+	device.set_frame_generation_requested(true);
+	CHECK_EQ(g_options.size(), size_t(2)); // On + Boost is applied as it is either way: nothing sent
 	device.set_sleep_mode(SleepMode{ ReflexMode::Off, 8333 });
 	CHECK_EQ(g_options.size(), size_t(3));
 	CHECK(g_options.back().mode == sl::ReflexMode::eLowLatency);
@@ -117,6 +119,22 @@ TEST(sl_reflex_mode_maps_to_streamline_and_carries_the_fps_cap) {
 	CHECK(st.mode_raised_for_frame_generation);
 	CHECK(st.latency_mode_enabled); // the device still drives Reflex, as the LL2 backend reports in mode Off
 	CHECK(st.sleep_mode_error.empty());
+	// The player switches Frame Generation off: Off is Off again, and reaches Streamline as eOff.
+	device.set_frame_generation_requested(false);
+	CHECK_EQ(g_options.size(), size_t(4));
+	CHECK(g_options.back().mode == sl::ReflexMode::eOff);
+	CHECK_EQ(g_options.back().frame_limit_us, 8333u); // the frame-rate limit stays
+	st = device.state();
+	CHECK(st.requested_mode == ReflexMode::Off);
+	CHECK(!st.mode_raised_for_frame_generation);
+	CHECK(st.latency_mode_enabled); // markers and the sleep continue in every mode
+	device.set_frame_generation_requested(false); // unchanged: nothing sent
+	CHECK_EQ(g_options.size(), size_t(4));
+	// ... and on again: raised again.
+	device.set_frame_generation_requested(true);
+	CHECK_EQ(g_options.size(), size_t(5));
+	CHECK(g_options.back().mode == sl::ReflexMode::eLowLatency);
+	CHECK(device.state().mode_raised_for_frame_generation);
 	// Back to an explicit mode: applied as asked.
 	device.set_sleep_mode(SleepMode{ ReflexMode::OnBoost, 0 });
 	CHECK(g_options.back().mode == sl::ReflexMode::eLowLatencyWithBoost);
@@ -124,9 +142,12 @@ TEST(sl_reflex_mode_maps_to_streamline_and_carries_the_fps_cap) {
 	CHECK(st.requested_mode == ReflexMode::OnBoost);
 	CHECK(!st.mode_raised_for_frame_generation);
 	CHECK(st.latency_mode_enabled);
-	CHECK(frame_generation_reflex_mode(ReflexMode::Off) == ReflexMode::On);
-	CHECK(frame_generation_reflex_mode(ReflexMode::On) == ReflexMode::On);
-	CHECK(frame_generation_reflex_mode(ReflexMode::OnBoost) == ReflexMode::OnBoost);
+	CHECK(frame_generation_reflex_mode(ReflexMode::Off, true) == ReflexMode::On);
+	CHECK(frame_generation_reflex_mode(ReflexMode::On, true) == ReflexMode::On);
+	CHECK(frame_generation_reflex_mode(ReflexMode::OnBoost, true) == ReflexMode::OnBoost);
+	CHECK(frame_generation_reflex_mode(ReflexMode::Off, false) == ReflexMode::Off);
+	CHECK(frame_generation_reflex_mode(ReflexMode::On, false) == ReflexMode::On);
+	CHECK(frame_generation_reflex_mode(ReflexMode::OnBoost, false) == ReflexMode::OnBoost);
 	// The free helpers directly.
 	CHECK(to_sl_reflex_mode(ReflexMode::Off) == sl::ReflexMode::eOff);
 	CHECK(to_sl_reflex_mode(ReflexMode::On) == sl::ReflexMode::eLowLatency);
@@ -254,16 +275,23 @@ TEST(sl_reflex_maps_statistics_from_streamline) {
 	CHECK(device2.latency_reports().empty());
 }
 
-TEST(sl_reflex_constructed_in_mode_off_applies_low_latency) {
+TEST(sl_reflex_constructed_in_mode_off_applies_low_latency_only_with_frame_generation_requested) {
 	reset_fake();
 	FrameTokenSource source(&fake_get_new_frame_token);
-	SlReflexDevice device(fake_api(source), SleepMode{ ReflexMode::Off, 0 });
+	SlReflexDevice device(fake_api(source), SleepMode{ ReflexMode::Off, 0 }, true);
 	CHECK_EQ(g_options.size(), size_t(1));
 	CHECK(!g_options.empty() && g_options[0].mode == sl::ReflexMode::eLowLatency);
 	const DeviceState st = device.state();
 	CHECK(st.requested_mode == ReflexMode::Off);
 	CHECK(st.mode_raised_for_frame_generation);
 	CHECK(st.latency_mode_enabled);
+	// Frame Generation permitted at startup but not requested (the player has it off): Off is Off.
+	SlReflexDevice not_requested(fake_api(source), SleepMode{ ReflexMode::Off, 0 });
+	CHECK_EQ(g_options.size(), size_t(2));
+	CHECK(g_options.back().mode == sl::ReflexMode::eOff);
+	CHECK(!not_requested.state().mode_raised_for_frame_generation);
+	CHECK(not_requested.state().requested_mode == ReflexMode::Off);
+	CHECK(not_requested.state().latency_mode_enabled);
 	// A device without the Streamline functions does not claim to drive Reflex.
 	SlReflexDevice incomplete(SlReflexApi{}, SleepMode{ ReflexMode::On, 0 });
 	CHECK(!incomplete.state().latency_mode_enabled);

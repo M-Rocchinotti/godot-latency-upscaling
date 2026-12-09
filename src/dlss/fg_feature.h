@@ -24,8 +24,8 @@
 namespace lu::dlss {
 
 // The NVIDIA GPU architecture, as far as Frame Generation cares. Frame Generation needs Ada or
-// newer; Multi Frame Generation (3x / 4x) needs Blackwell. "Unknown" is the honest value until a
-// later milestone really queries it; it counts as unsupported.
+// newer; Multi Frame Generation (3x / 4x) needs Blackwell. "Unknown" is the value for an adapter
+// that was not probed or whose name the classifier cannot place; it counts as unsupported.
 enum class NvArchitecture : int { Unknown = 0, PreAda = 1, Ada = 2, Blackwell = 3 };
 
 // Frame Generation's minimum NVIDIA driver (README requirements: 520, 527.64+ for native Vulkan
@@ -136,6 +136,46 @@ struct FgUiRecomposition {
 // `hud_less_valid` / `ui_valid`: the game supplied the image and it resolved to a Vulkan image.
 FgUiRecomposition fg_ui_recomposition(bool fg_driving, bool hud_less_valid, bool ui_valid);
 
+// When to look a game-provided HUD-less / UI texture up again after it did not resolve to a Vulkan
+// image. A SubViewport's texture can lack its RenderingDevice backing for a frame (zero size, not
+// allocated yet), so one failure must not switch UI recomposition off for good; a freed RID never
+// resolves and makes the engine report an error per lookup, so it must not be tried every frame
+// either. A failed RID (identified by the serial of its set call) is tried again after FIRST_WAIT
+// frames, then after twice as many each time up to MAX_WAIT, and at once when the game sets it
+// anew or Frame Generation is requested again (reset()). Render thread only; pure, unit-tested.
+struct LayerResolveRetry {
+	static constexpr uint32_t FIRST_WAIT = 30;
+	static constexpr uint32_t MAX_WAIT = 960;
+
+	// Once per frame in which the layer would be resolved: whether to look it up this frame.
+	bool should_try(uint64_t serial) {
+		if (serial != failed_serial_) {
+			return true;
+		}
+		if (frames_left_ > 1) {
+			--frames_left_;
+			return false;
+		}
+		return true;
+	}
+	void failed(uint64_t serial) {
+		wait_ = serial != failed_serial_ ? FIRST_WAIT : (wait_ * 2 > MAX_WAIT ? MAX_WAIT : wait_ * 2);
+		failed_serial_ = serial;
+		frames_left_ = wait_;
+	}
+	void resolved() { reset(); }
+	void reset() {
+		failed_serial_ = 0; // serials start at 1
+		frames_left_ = 0;
+		wait_ = FIRST_WAIT;
+	}
+
+private:
+	uint64_t failed_serial_ = 0;
+	uint32_t frames_left_ = 0;
+	uint32_t wait_ = FIRST_WAIT;
+};
+
 // "" when Frame Generation could run on these caps, otherwise a player-actionable reason (without a
 // leading "unavailable: "; the public API adds that, mirroring get_dlss_status()).
 std::string check_frame_generation(const FgCaps &caps);
@@ -150,14 +190,14 @@ struct FgStatus {
 	int max_multiplier = 1; // the highest multiplier the hardware offers (1 = none)
 };
 
-// Process-wide holder, configured once at CORE start-up (bootstrap.cpp). Guarded off in milestone
-// H1: configure() is called with a stub (not probed), so status().supported is false everywhere.
+// Process-wide holder, configured once at CORE start-up (bootstrap.cpp) with the caps of the first
+// adapter and, where the hardware could run Frame Generation, the reason this run does not prepare it.
 class FgFeature {
 public:
 	static FgFeature &get();
 
-	// CORE initialisation. `caps`: the capability for this run (milestone H1 passes a stub that was
-	// not probed, so Frame Generation reports "unavailable" regardless of the GPU).
+	// CORE initialisation. `caps`: the capability for this run (not probed in the editor and without
+	// the hook: Frame Generation then reports "unavailable" regardless of the GPU).
 	void configure(const FgCaps &caps);
 
 	// The runtime's real multiplier ceiling, from slDLSSGGetState().numFramesToGenerateMax once Frame

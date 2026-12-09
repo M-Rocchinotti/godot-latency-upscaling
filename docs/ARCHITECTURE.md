@@ -661,9 +661,11 @@ were added afterwards and are covered by unit tests and code review, not yet by 
 3. **Reflex through Streamline.** `SlReflexDevice` implements the same contract as `Ll2Device` on
    `slReflexSetOptions` / `slReflexSleep` / `slPCLSetMarker`, reusing `FrameSequencer`. One
    `FrameTokenSource` mints one Streamline frame token per frame (advanced at the Reflex sleep) for
-   the markers, the Super Resolution evaluation and Frame Generation. Reflex mode Off is applied as
-   On (1.0.0): NVIDIA requires Reflex with DLSS-G; the requested mode stays readable
-   (`reflex.requested_mode`, `mode_raised_for_frame_generation`).
+   the markers, the Super Resolution evaluation and Frame Generation. While the addon requests
+   Frame Generation, Reflex mode Off is applied as On (1.0.0): NVIDIA requires Reflex with DLSS-G;
+   the requested mode stays readable (`reflex.requested_mode`, `mode_raised_for_frame_generation`).
+   With the request off (the player switched Frame Generation off, a menu without a 3D camera) Off
+   reaches `slReflexSetOptions` as `eOff`.
 4. **Present markers through a minimal present hook (1.0.0).** In Frame Generation mode the LL2
    queue hooks stay off, and the present must reach Streamline's interposer exactly as Godot issued
    it. `reflex::SlPresentHooks` is installed instead: a pass-through that changes nothing (no

@@ -47,8 +47,8 @@ sl::ReflexMode to_sl_reflex_mode(ReflexMode mode) {
 	return sl::ReflexMode::eOff;
 }
 
-ReflexMode frame_generation_reflex_mode(ReflexMode requested) {
-	return requested == ReflexMode::Off ? ReflexMode::On : requested;
+ReflexMode frame_generation_reflex_mode(ReflexMode requested, bool frame_generation_requested) {
+	return frame_generation_requested && requested == ReflexMode::Off ? ReflexMode::On : requested;
 }
 
 sl::FrameToken *FrameTokenSource::advance_locked() {
@@ -74,8 +74,8 @@ sl::FrameToken *FrameTokenSource::current() {
 	return current_ != nullptr ? current_ : advance_locked();
 }
 
-SlReflexDevice::SlReflexDevice(const SlReflexApi &api, const SleepMode &mode) :
-		api_(api), mode_(mode) {
+SlReflexDevice::SlReflexDevice(const SlReflexApi &api, const SleepMode &mode, bool frame_generation_requested) :
+		api_(api), mode_(mode), fg_requested_(frame_generation_requested) {
 	bool log_raise = false;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
@@ -87,17 +87,19 @@ SlReflexDevice::SlReflexDevice(const SlReflexApi &api, const SleepMode &mode) :
 }
 
 bool SlReflexDevice::apply_options_locked() {
-	// mode_ keeps what the user asked for; what is applied is never Off (Frame Generation needs Reflex).
-	mode_raised_ = frame_generation_reflex_mode(mode_.mode) != mode_.mode;
-	const bool log_raise = mode_raised_ && !raise_logged_;
-	raise_logged_ = raise_logged_ || mode_raised_;
+	// mode_ keeps what the user asked for; what is applied is not Off while Frame Generation is
+	// requested (DLSS-G needs Reflex). Logged each time the raise begins.
+	const ReflexMode applied = frame_generation_reflex_mode(mode_.mode, fg_requested_);
+	const bool raised = applied != mode_.mode;
+	const bool log_raise = raised && !mode_raised_;
+	mode_raised_ = raised;
 	if (api_.set_options == nullptr) {
 		options_error_ = "the sl.reflex set-options function is missing";
 		options_applied_ = false;
 		return log_raise;
 	}
 	sl::ReflexOptions options{};
-	options.mode = to_sl_reflex_mode(frame_generation_reflex_mode(mode_.mode));
+	options.mode = to_sl_reflex_mode(applied);
 	options.frameLimitUs = mode_.minimum_interval_us; // Reflex's own FPS cap (driver-aware)
 	const sl::Result r = api_.set_options(options);
 	options_applied_ = r == sl::Result::eOk;
@@ -106,7 +108,25 @@ bool SlReflexDevice::apply_options_locked() {
 }
 
 void SlReflexDevice::log_mode_raised() {
-	log::info("Reflex mode Off is applied as On while Frame Generation is active: DLSS Frame Generation requires Reflex");
+	log::info("Reflex mode Off is applied as On while Frame Generation is on: DLSS Frame Generation requires Reflex");
+}
+
+void SlReflexDevice::set_frame_generation_requested(bool requested) {
+	bool log_raise = false;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (fg_requested_ == requested) {
+			return;
+		}
+		fg_requested_ = requested;
+		if (mode_.mode != ReflexMode::Off) {
+			return; // On and On + Boost are applied as they are either way: nothing to send
+		}
+		log_raise = apply_options_locked();
+	}
+	if (log_raise) {
+		log_mode_raised();
+	}
 }
 
 void SlReflexDevice::set_sleep_mode(const SleepMode &mode) {

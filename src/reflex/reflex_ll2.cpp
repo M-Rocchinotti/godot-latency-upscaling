@@ -743,14 +743,32 @@ std::shared_ptr<ReflexDevice> ReflexFeature::active_device() {
 
 void ReflexFeature::enable_streamline_reflex(const SlReflexApi &api) {
 	SleepMode mode;
+	bool fg_requested = false;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		mode = mode_;
+		fg_requested = fg_requested_;
 	}
-	std::shared_ptr<SlReflexDevice> device = std::make_shared<SlReflexDevice>(api, mode); // the ctor applies the mode
-	std::lock_guard<std::mutex> lock(mutex_);
-	sl_device_ = device;
+	std::shared_ptr<SlReflexDevice> device = std::make_shared<SlReflexDevice>(api, mode, fg_requested); // the ctor applies the mode
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		sl_device_ = device;
+		fg_requested = fg_requested_;
+	}
+	device->set_frame_generation_requested(fg_requested); // in case it changed meanwhile
 	log::info("Reflex now runs through NVIDIA Streamline (sl.reflex) for Frame Generation");
+}
+
+void ReflexFeature::set_frame_generation_requested(bool requested) {
+	std::shared_ptr<SlReflexDevice> device;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		fg_requested_ = requested;
+		device = sl_device_;
+	}
+	if (device) {
+		device->set_frame_generation_requested(requested);
+	}
 }
 
 std::shared_ptr<SlReflexDevice> ReflexFeature::streamline_device() {

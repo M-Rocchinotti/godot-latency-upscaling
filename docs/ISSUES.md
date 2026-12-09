@@ -243,7 +243,7 @@ owner's agreement, `tools/rtx_remote.py`), and what to look for:
 | `python tools/rtx_remote.py session dlss_tests --window-ok -- --script res://tests/dlss_tests.gd` | all checks pass as with 0.3.0 (26 of 26 then); the status is "active (...)" during the image tests; `dlss_frames.carried_resets` stays 0 in a run without failed evaluations; the optimal render sizes per mode are the ones of 0.3.0 (README "DLSS results") |
 | `python tools/rtx_remote.py session dlss_bench --window-ok -- --script res://tests/dlss_bench.gd -- --size=1920x1080` | GPU times in the range of the 0.3.0 table; no regression from the cached optimal size |
 | Frame Generation windowed probe: `python tools/rtx_remote.py session fg_on --window-ok --env "GODOT_LATENCY_UPSCALING_SETTINGS=fg/enabled=1;fg/mode=1;dlss/quality=1" --env GODOT_LATENCY_UPSCALING_VERBOSE=1 -- --script res://tests/upscaler_run.gd -- --frames=300` | `LU_STATUS`: `frame_generation.permitted`, `available` and `active` true, `status` "active (Nx, ...)"; `reflex.active` true through `sl.reflex`; no `Unable to find 'common' constants` and no "common constants" warning in the Streamline log (the camera constants); no device loss |
-| the same with `reflex/mode=0` added | `reflex.requested_mode` 0, `mode_raised_for_frame_generation` true, Frame Generation still active (not "off: Reflex is not active") |
+| the same with `reflex/mode=0` added | `reflex.requested_mode` 0, `mode_raised_for_frame_generation` true while Frame Generation is active, Frame Generation still active (not "off: Reflex is not active"); with `fg/mode` switched to Off at run time (`frame_generation = 0`): `mode_raised_for_frame_generation` false and Reflex really off |
 | the same with `--render-thread separate` | status "unavailable: Frame Generation needs the default render thread model"; DLSS Super Resolution and Reflex still work |
 | the same with the four Frame Generation DLLs moved out of `bin/nvidia/` | status "unavailable: the NVIDIA Frame Generation runtime files are missing: ..."; `permitted` false; Reflex active on the `VK_NV_low_latency2` path (`VK_NV_low_latency2` among the device extensions the addon added) |
 | a probe that reads `get_latency_stats()` under Frame Generation | `present_ms` non-zero (PRESENT_START / PRESENT_END reach `sl.pcl`), `sleeps` advancing, `sleep_timeouts` 0 |
@@ -274,7 +274,12 @@ The last three rows before the validation run need a probe script that is not in
   upscaled, the output size Auto decides with is the root window's size, not the render buffers'
   target size; with a stretch mode where the two differ, the first decision can be for the wrong
   size and is corrected with the first upscaled frame (if Auto means "off" for the window size,
-  no frame is upscaled and it is not corrected).
+  no frame is upscaled and it is not corrected). In the other direction (a window of 1080p or
+  more around a smaller stretched viewport) that is one takeover and one give-back: the sampled
+  target size is kept across the give-back and holds Auto off until the window's size changes.
+  Godot has no public accessor for the root viewport's render-target size under a stretch mode
+  (`Viewport::_get_size()` is internal, `get_visible_rect()` and the viewport texture's size are
+  the 2D size), so the first decision cannot simply ask for it.
 - **`SlPresentHooks` marks the first present of a frame only.** With several windows, the first
   `vkQueuePresentKHR` of a frame gets PRESENT_START / PRESENT_END, whichever window it is for;
   further presents of that frame get none. Frame Generation with more than one native window is

@@ -340,14 +340,14 @@ void Upscaler::update_state(Window *root) {
 			inactive_reason_ = "the upscaler failed and was switched off: " + failure_;
 		}
 		if (applied_) {
-			restore_viewport_and_camera();
+			restore_viewport_and_camera(upscale::GiveBack::Failed);
 		}
 		return;
 	}
 	if (!enabled_) {
 		inactive_reason_ = "disabled (dlss/enabled is off)";
 		if (applied_) {
-			restore_viewport_and_camera();
+			restore_viewport_and_camera(upscale::GiveBack::Disabled);
 		}
 		return;
 	}
@@ -376,7 +376,10 @@ void Upscaler::update_state(Window *root) {
 	if (mode == upscale::Quality::Auto && !upscale::resolve_auto(target, mode)) {
 		inactive_reason_ = "Auto: output below 1920x1080, where NVIDIA recommends DLSS off";
 		if (applied_) {
-			restore_viewport_and_camera();
+			// The sample that just said "below 1920x1080" is kept (upscale::keep_target_sample): it is
+			// what keeps Auto off while the window, which may be larger than a stretched viewport's
+			// render target, stays as it is.
+			restore_viewport_and_camera(upscale::GiveBack::AutoOff);
 		}
 		return;
 	}
@@ -493,7 +496,7 @@ bool Upscaler::track_camera(Window *root, bool verify_effects) {
 	return true;
 }
 
-void Upscaler::restore_viewport_and_camera() {
+void Upscaler::restore_viewport_and_camera(upscale::GiveBack reason) {
 	SceneTree *tree = Object::cast_to<SceneTree>(Engine::get_singleton()->get_main_loop());
 	Window *root = tree != nullptr ? tree->get_root() : nullptr;
 	if (root != nullptr && applied_) {
@@ -521,10 +524,12 @@ void Upscaler::restore_viewport_and_camera() {
 	upscaled_since_apply_ = false;
 	idle_reason_.clear();
 	render_target_id_ = 0;
-	// Nothing is upscaled from here on, so the sampled sizes describe no frame any more (and a stale
-	// target size must not decide what Auto sees when the window changes).
-	sampled_target_ = upscale::Size{};
-	root_at_sample_ = upscale::Size{};
+	// Nothing is upscaled from here on, so the published sizes describe no frame any more. The sample
+	// update() decides with is another matter: see upscale::keep_target_sample.
+	if (!upscale::keep_target_sample(reason)) {
+		sampled_target_ = upscale::Size{};
+		root_at_sample_ = upscale::Size{};
+	}
 	render_size_packed_.store(0, std::memory_order_relaxed);
 	target_size_packed_.store(0, std::memory_order_relaxed);
 	{
@@ -538,7 +543,7 @@ void Upscaler::restore_viewport_and_camera() {
 
 void Upscaler::shutdown() {
 	if (applied_) {
-		restore_viewport_and_camera();
+		restore_viewport_and_camera(upscale::GiveBack::Shutdown);
 	}
 	optimal_valid_ = false; // the runtime that answered is about to go away
 	effect_.unref(); // the camera no longer references it either
@@ -806,12 +811,13 @@ dlss::EvaluateImage evaluate_image(RenderingDevice *rd, const RID &texture, VkIm
 // ViewportTexture) — so convert it to the backing RenderingDevice texture first. A texture without
 // an RD backing, or a RID the game has freed meanwhile, yields no image: the EvaluateImage stays
 // invalid, which keeps Frame Generation on the present-only path (no regression). Such a RID is
-// remembered by the serial of its set call (`failed_serial`) and not looked up again until the game
-// sets it anew, because the engine reports an error for every lookup of a freed RID. (A
+// looked up again only every so many frames (`retry`, dlss::LayerResolveRetry): a texture that was
+// merely not allocated yet comes back by itself, and a freed one, for which the engine reports an
+// error per lookup, costs an error every few seconds at most, not one per frame. (A
 // RenderingServer RID is never handed to RenderingDevice: the two are different id spaces.)
-dlss::EvaluateImage game_evaluate_image(RenderingDevice *rd, const RID &rs_texture, uint64_t serial, uint64_t &failed_serial,
+dlss::EvaluateImage game_evaluate_image(RenderingDevice *rd, const RID &rs_texture, uint64_t serial, dlss::LayerResolveRetry &retry,
 		VkImageLayout layout) {
-	if (!rs_texture.is_valid() || serial == failed_serial) {
+	if (!rs_texture.is_valid() || !retry.should_try(serial)) {
 		return dlss::EvaluateImage();
 	}
 	dlss::EvaluateImage image;
@@ -819,8 +825,10 @@ dlss::EvaluateImage game_evaluate_image(RenderingDevice *rd, const RID &rs_textu
 	if (rd_texture.is_valid() && rd->texture_is_valid(rd_texture)) {
 		image = evaluate_image(rd, rd_texture, layout);
 	}
-	if (!image.valid()) {
-		failed_serial = serial;
+	if (image.valid()) {
+		retry.resolved();
+	} else {
+		retry.failed(serial);
 	}
 	return image;
 }
@@ -881,10 +889,16 @@ void Upscaler::set_dlss_job(uint32_t job, RenderSceneBuffersRD *rb, const RID &v
 	// layer, if it set them. Both are composited images Godot samples, so shader-read-only is their
 	// layout at the marker. The backend only tags them when Frame Generation drives, so they are
 	// only resolved while Frame Generation is requested: with it off nothing is looked up.
-	if (fg_request_on_.load(std::memory_order_relaxed)) {
-		in.hud_less = game_evaluate_image(rd, snap.hudless_source, snap.hudless_serial, failed_hudless_serial_,
+	const bool fg_requested = fg_request_on_.load(std::memory_order_relaxed);
+	if (fg_requested && !fg_request_was_on_) {
+		hudless_retry_.reset(); // Frame Generation was switched on (again): look both up at once
+		ui_retry_.reset();
+	}
+	fg_request_was_on_ = fg_requested;
+	if (fg_requested) {
+		in.hud_less = game_evaluate_image(rd, snap.hudless_source, snap.hudless_serial, hudless_retry_,
 				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-		in.ui = game_evaluate_image(rd, snap.ui_layer, snap.ui_serial, failed_ui_serial_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		in.ui = game_evaluate_image(rd, snap.ui_layer, snap.ui_serial, ui_retry_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 	}
 	// Whether the game SET each RID (non-empty), independent of whether it resolved to a Vulkan image:
 	// the status surface reports "provided" and "valid" separately so a non-resolving RID can be told

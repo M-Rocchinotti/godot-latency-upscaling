@@ -25,6 +25,8 @@ Suites (headed ones open a window: a swapchain is needed for Reflex):
                               across a resize (tests/upscaler_lifecycle_run.gd)
   upscaler (pipeline failure) the same run with the pipeline forced to fail: the failure is
                               reported and the viewport is given back with a live image
+  frame-rate limit without ... reflex/fps_limit holds without a Reflex device (the extension hidden),
+                              and is not applied with the addon disabled (tests/fps_limit_run.gd)
   rtx harness                 tools/rtx_remote.py's preflight returns and logs only the GPU load and
                               two yes/no answers (tests/test_rtx_remote.py)
   nvidia runtime              fetching the NVIDIA runtime: tools/fetch_nvidia_sdk.py and the editor
@@ -115,6 +117,10 @@ ALLOWED_SKIPS = {
         "Auto only upscales at an output of 1920x1080 or more, and the display of the reference machine is "
         "1024x768, so no window can reach that size; the decision itself (which size counts after a resize, "
         "Auto below 1920x1080) is unit-tested (test_quality.cpp)",
+    "upscaler (lifecycle): Auto with a stretched viewport":
+        "needs a window of 1920x1080 or more around a smaller stretched viewport, and the display of the reference "
+        "machine is 1024x768; the decision sequence (one takeover, then off for as long as the window stays) is "
+        "unit-tested (test_quality.cpp, quality_auto_with_a_stretched_viewport_does_not_loop)",
 }
 SKIPPED: list[str] = []
 
@@ -568,6 +574,30 @@ def suite_upscaler() -> bool:
     return all_ok
 
 
+def suite_fps_limit_without_reflex() -> bool:
+    """reflex/fps_limit where no Reflex device exists (the extension hidden: any non-NVIDIA GPU or old
+    driver): the addon waits itself, so the limit holds. With the addon disabled nothing is limited."""
+    all_ok = True
+    for label, env, expect, expectation in (
+        ("limit holds", {HIDE: "VK_NV_low_latency2", "GODOT_LATENCY_UPSCALING_SETTINGS": "reflex/fps_limit=30"},
+         lambda r: 30.0 < r["interval_ms"] < 40.0 and not r["reflex_supported"] and r["sleeps"] == 0 and r["fps_limit"] == 30.0,
+         "33.3 ms per frame at a 30 fps limit, no Reflex sleep"),
+        ("addon disabled", {"GODOT_LATENCY_UPSCALING_DISABLE": "1", "GODOT_LATENCY_UPSCALING_SETTINGS": "reflex/fps_limit=30"},
+         lambda r: r["interval_ms"] < 25.0 and not r["hook_installed"],
+         "general/enabled off: the addon does nothing, frames are not limited"),
+    ):
+        code, out = godot(["--script", "res://tests/fps_limit_run.gd"], f"test_fps_limit_{label.replace(' ', '_')}", env)
+        line = next((l for l in out.splitlines() if l.startswith("FPS_LIMIT ")), None)
+        measured = json.loads(line[len("FPS_LIMIT "):]) if line else {}
+        problems = problems_in(out)
+        try:
+            ok = code == 0 and bool(measured) and expect(measured) and not problems
+        except KeyError as missing:
+            ok, problems = False, problems + [f"result lacks {missing}"]
+        all_ok &= result(f"frame-rate limit without Reflex: {label}", ok, f"{expectation}; measured {measured}", problems)
+    return all_ok
+
+
 def suite_portable() -> bool:
     # README examples with the extension loaded / removed / without a library, filtered exports.
     proc = subprocess.run([sys.executable, str(ROOT / "tests" / "run_portable.py")], cwd=ROOT,
@@ -594,6 +624,7 @@ SUITES = [
     ("reflex render thread", suite_reflex_render_thread),
     ("pass-through", suite_pass_through),
     ("upscaler", suite_upscaler),
+    ("frame-rate limit without Reflex", suite_fps_limit_without_reflex),
     ("nvidia runtime", suite_nvidia_runtime),
     ("rtx harness", suite_rtx_harness),
     ("fallback", suite_fallbacks),

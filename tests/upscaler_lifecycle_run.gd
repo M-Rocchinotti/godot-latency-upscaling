@@ -13,7 +13,8 @@ extends SceneTree
 ##   give-back   a project that itself uses FSR2 at the upscaler's scale gets a live image back when
 ##               the upscaler is switched off (Godot's setters return early for unchanged values)
 ##   auto        (only on a display of at least 1920x1080) Auto switches off when the window shrinks
-##               below 1920x1080 and comes back when it grows again
+##               below 1920x1080 and comes back when it grows again; with stretch mode "viewport" and
+##               a base size below 1920x1080 in such a window it settles on off after one takeover
 ##
 ## With GODOT_LATENCY_UPSCALING_TEST_FAULT=upscaler_pipeline (the pipeline cannot be created) only the
 ## failure path is checked: the upscaler reports the failure, is not "active", and the viewport is
@@ -100,6 +101,7 @@ func _run() -> void:
 	await _test_user_change()
 	await _test_give_back()
 	await _test_auto()
+	await _test_auto_stretched()
 	_finish()
 
 
@@ -227,6 +229,40 @@ func _test_auto() -> void:
 		_check("Auto back at %s (round %d): off again" % [SIZE, round + 1], off and not _status()["active"]
 				and _lu.get_dlss_status().begins_with("off: Auto"), _lu.get_dlss_status())
 	_lu.dlss_quality = _lu.DLSS_QUALITY_PERFORMANCE
+
+
+# Stretch mode "viewport" with a base size below 1920x1080 in a window of 1080p or more: the window's
+# size says "upscale", the render buffers' real target size says "off". One takeover finds that out;
+# after it Auto must stay off (it used to take over and give back every few frames, for ever).
+func _test_auto_stretched() -> void:
+	var screen := DisplayServer.screen_get_size()
+	if screen.x < 1920 or screen.y < 1080:
+		print("SKIP Auto with a stretched viewport  (the display is %s: no window of 1920x1080 or more)" % screen)
+		return
+	_lu.dlss_enabled = false
+	await _frames(4)
+	root.content_scale_mode = Window.CONTENT_SCALE_MODE_VIEWPORT
+	root.content_scale_size = Vector2i(1152, 648)
+	DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_FULLSCREEN)
+	await _frames(30)
+	_dlss_signals.clear()
+	_lu.dlss_quality = _lu.DLSS_QUALITY_AUTO
+	_lu.dlss_enabled = true
+	await _frames(60)
+	var takeovers: int = _status()["takeovers"]
+	var signals := _dlss_signals.size()
+	await _frames(120)
+	var s := _status()
+	_check("Auto with a stretched sub-1080p viewport settles on off (no take-over / give-back loop)",
+			s["takeovers"] == takeovers and not s["active"] and not s["viewport_taken_over"]
+			and _lu.get_dlss_status().begins_with("off: Auto") and _dlss_signals.size() == signals,
+			"takeovers %d -> %d in 120 frames, %d status signals, %s" % [takeovers, s["takeovers"], _dlss_signals.size() - signals,
+					_lu.get_dlss_status()])
+	DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
+	DisplayServer.window_set_size(SIZE)
+	root.content_scale_mode = Window.CONTENT_SCALE_MODE_DISABLED
+	_lu.dlss_quality = _lu.DLSS_QUALITY_PERFORMANCE
+	await _frames(20)
 
 
 func _test_failure() -> void:

@@ -24,6 +24,7 @@
 #pragma once
 
 #include "dlss/dlss_recorder.h"
+#include "dlss/fg_feature.h"
 #include "dlss/upscaler_provider.h"
 #include "godot/velocity_fill.h"
 #include "upscale/camera_cut.h"
@@ -171,8 +172,8 @@ private:
 		// Generation drives. RID is a trivially copyable handle, so the snapshot copy is cheap.
 		godot::RID hudless_source;
 		godot::RID ui_layer;
-		// +1 whenever the game sets the RID (again): a RID that did not resolve is not resolved again
-		// until then (a freed RID would make the engine report an error every frame).
+		// +1 whenever the game sets the RID (again): a RID that did not resolve is looked up again then,
+		// and otherwise only every so many frames (dlss::LayerResolveRetry).
 		uint64_t hudless_serial = 0;
 		uint64_t ui_serial = 0;
 	};
@@ -243,7 +244,7 @@ private:
 			int render_height, float &jitter_x, float &jitter_y);
 	void debug_readbacks(godot::RenderSceneData *scene, godot::RenderSceneBuffersRD *rb, const godot::RID &filled_velocity,
 			float jitter_x, float jitter_y, uint32_t phase, uint32_t phase_count);
-	void restore_viewport_and_camera();
+	void restore_viewport_and_camera(upscale::GiveBack reason);
 	void set_error(const std::string &error);
 
 	// Main thread.
@@ -310,8 +311,10 @@ private:
 	// The Frame Generation request (main thread writes): the game's HUD-less / UI images are only
 	// resolved while it is on.
 	std::atomic<bool> fg_request_on_{ false };
-	uint64_t failed_hudless_serial_ = 0; // Snapshot::hudless_serial of a RID that did not resolve
-	uint64_t failed_ui_serial_ = 0;
+	// Render thread: when a game-provided RID that did not resolve is looked up again.
+	dlss::LayerResolveRetry hudless_retry_;
+	dlss::LayerResolveRetry ui_retry_;
+	bool fg_request_was_on_ = false; // the request as the last DLSS job saw it
 	std::atomic<bool> reset_requested_{ false };
 	std::atomic<int> reset_phase_{ -1 };
 	std::atomic<int> requested_reason_{ 0 };

@@ -63,8 +63,10 @@ public:
 	void set_reflex_mode(ReflexMode mode);
 	ReflexMode get_reflex_mode() const;
 	// 0 = no limit, else 10 to 1000 frames per second (fractions allowed); a value between 0 and 10 is
-	// raised to 10. Enforced by the Reflex sleep, and by a plain wait in frames where that sleep does
-	// not run (a minimised window, a suspended sleep), so it replaces Engine.max_fps.
+	// raised to 10. Enforced by the Reflex sleep (driver-paced), and by a plain wait where that sleep
+	// does not run: a minimised window, a suspended sleep, and a GPU or driver without Reflex. So it
+	// replaces Engine.max_fps on every machine. Not applied where the addon does not act on the
+	// process at all (general/enabled off, the editor without enable_in_editor).
 	void set_reflex_fps_limit(double fps);
 	double get_reflex_fps_limit() const;
 	godot::Dictionary get_latency_stats() const;
@@ -156,7 +158,8 @@ private:
 	// `with_counters` false leaves out the numbers that change every frame (for change detection).
 	godot::String frame_generation_status_text(bool with_counters) const;
 	void reflex_frame(); // on_frame(): the Reflex part (render end, sleep, simulation start)
-	void emit_status_changes(bool force_slow); // the *_changed signals, from the main thread
+	void wait_out_frame_limit(bool reflex_slept); // reflex_fps_limit in a frame without a Reflex sleep
+	void emit_status_changes(); // the *_changed signals, from the main thread
 	void on_frame_pre_draw(); // Reflex
 	void on_upscaler_pre_draw(); // the upscaler's camera tracking
 	void on_render_frame_begin(int64_t frame_id);

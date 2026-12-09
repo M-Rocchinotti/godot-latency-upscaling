@@ -383,3 +383,59 @@ TEST(fg_feature_reports_the_configured_caps) {
 	CHECK(!s.available);
 	CHECK(s.reason.find("does not support Frame Generation") != std::string::npos);
 }
+
+TEST(fg_layer_that_did_not_resolve_is_retried_without_spamming) {
+	LayerResolveRetry retry;
+	int lookups = 0;
+	auto frame = [&](uint64_t serial, bool resolves) {
+		if (!retry.should_try(serial)) {
+			return false;
+		}
+		++lookups;
+		if (resolves) {
+			retry.resolved();
+		} else {
+			retry.failed(serial);
+		}
+		return resolves;
+	};
+	// A SubViewport texture that is not allocated on the first frame: looked up again after 30
+	// frames, not never (which switched UI recomposition off until the game set the RID again).
+	CHECK(!frame(1, false));
+	for (int i = 0; i < 29; ++i) {
+		CHECK(!frame(1, true)); // not looked up in between
+	}
+	CHECK_EQ(lookups, 1);
+	CHECK(frame(1, true)); // frame 30: resolved
+	CHECK_EQ(lookups, 2);
+	CHECK(frame(1, true)); // and every frame from then on
+	CHECK_EQ(lookups, 3);
+
+	// A freed RID never resolves: the lookups (each an engine error) thin out to one per 960 frames.
+	retry.reset();
+	lookups = 0;
+	for (int i = 0; i < 6000; ++i) {
+		frame(7, false);
+	}
+	CHECK(lookups >= 8 && lookups <= 12); // 30, 60, ... 960, 960, ...: not 6000
+	const int before = lookups;
+	for (int i = 0; i < 959; ++i) {
+		frame(7, false);
+	}
+	CHECK(lookups <= before + 1);
+
+	// The game sets the RID again (a new serial): looked up at once, and its own back-off starts short.
+	CHECK(frame(8, true));
+	CHECK(!frame(9, false));
+	for (int i = 0; i < 29; ++i) {
+		frame(9, false);
+	}
+	lookups = 0;
+	frame(9, false);
+	CHECK_EQ(lookups, 1);
+	// Frame Generation requested again (reset): looked up at once whatever was pending.
+	retry.reset();
+	lookups = 0;
+	frame(9, false);
+	CHECK_EQ(lookups, 1);
+}

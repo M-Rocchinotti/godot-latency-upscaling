@@ -364,7 +364,7 @@ bool Streamline::initialize(const vk::DeviceContext &, std::string &reason) {
 	}
 	device_ready_ = true;
 	// Phase 3: resolve the Frame Generation plugins' functions now that the device is set (required by
-	// slGetFeatureFunction). Guarded off: this never fails DLSS and nothing drives rendering with them.
+	// slGetFeatureFunction). A failure here never fails DLSS Super Resolution.
 	if (fg_permitted_) {
 		resolve_frame_generation_functions();
 		if (fg_runtime_ready_) {

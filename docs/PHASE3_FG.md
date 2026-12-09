@@ -46,8 +46,9 @@ Generation reuses that foundation:
 - **Mandatory Reflex -> sl.reflex switch when FG is permitted.** Where FG is permitted at startup,
   the addon stops driving Reflex directly through `VK_NV_low_latency2` and hands the Reflex markers
   and sleep to `sl.reflex` / `sl.pcl`, because Streamline's FG scheduler and Reflex must agree on
-  frame pacing. Reflex mode Off is applied as On there (NVIDIA requires Reflex with DLSS-G; the
-  requested mode stays readable in `get_status()["reflex"]["requested_mode"]`). Where FG is not
+  frame pacing. While Frame Generation is requested, Reflex mode Off is applied as On (NVIDIA
+  requires Reflex with DLSS-G; the requested mode stays readable in
+  `get_status()["reflex"]["requested_mode"]`); with the request off, Off is passed on as Off. Where FG is not
   permitted the addon keeps its existing direct Reflex path (unchanged from Phase 1/2). This switch
   is the single riskiest behavioural change of Phase 3, which is why the permit also requires the
   runtime files to be there: without them the player would have no Reflex at all.

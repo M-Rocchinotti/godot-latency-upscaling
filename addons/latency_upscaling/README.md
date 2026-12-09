@@ -42,7 +42,7 @@ func _ready() -> void:
 More of the singleton (the repository README has the full table):
 
 - `reflex_fps_limit`: 0 or 10 to 1000, fractions allowed; it also holds in frames without a Reflex
-  sleep (a minimised window), so use it instead of `Engine.max_fps`.
+  sleep (a minimised window) and on GPUs without Reflex, so use it instead of `Engine.max_fps`.
 - `get_latency_stats()`: also the median, 95th percentile and maximum of the latency,
   `present_end_to_gpu_start_ms`, and the sleep counters `sleeps`, `sleeps_skipped`, `sleep_timeouts`.
 - `is_dlss_active()` / `get_dlss_status()`: "active (...)" only while frames are really upscaled;
@@ -91,7 +91,7 @@ on the same DLSS path and the same NVIDIA runtime. Permit it in Project Settings
 `latency_upscaling/fg/enabled = true` and `fg/mode = On`, both set when the game starts; it needs
 the runtime's Frame Generation files installed, the Forward+ renderer, Godot's default render thread
 model, HAGS on and VSync off. It is gated on real FG hardware, so on a non-FG GPU these settings
-change nothing. Where it is permitted Reflex runs through Streamline and mode Off is applied as On;
+change nothing. Where it is permitted Reflex runs through Streamline, and while it is on mode Off is applied as On;
 while nothing is upscaled (a 2D menu) it is switched off by itself. For a clean UI on generated
 frames the game renders its HUD on a transparent `SubViewport` and hands the addon the HUD-less scene
 and the UI layer (`set_hudless_source()` / `set_ui_layer()`); otherwise FG is present-only and the

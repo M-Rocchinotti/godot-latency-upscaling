@@ -325,7 +325,7 @@ void LatencyUpscaling::on_frame() {
 	reflex_frame();
 	// After the sleep and SIMULATION_START: what a script does in a handler is part of the next
 	// frame's simulation, and never delays the sleep.
-	emit_status_changes(false);
+	emit_status_changes();
 }
 
 void LatencyUpscaling::reflex_frame() {
@@ -333,6 +333,13 @@ void LatencyUpscaling::reflex_frame() {
 	frame_device_ = active_reflex_device();
 	reflex::ReflexDevice *device = frame_device_.get();
 	if (device == nullptr) {
+		// No Reflex device (not an NVIDIA GPU, a driver without VK_NV_low_latency2, no window
+		// swapchain yet): the frame-rate limit still holds, as a plain wait, wherever the addon is
+		// allowed to act on this process (not with general/enabled off, not in the editor unless
+		// enable_in_editor), so a game can rely on reflex_fps_limit in place of Engine.max_fps.
+		if (fps_interval_us_ != 0 && boot_state().reflex_enabled) {
+			wait_out_frame_limit(false);
+		}
 		return;
 	}
 	reflex::FrameSequencer &sequencer = device->sequencer();
@@ -356,14 +363,19 @@ void LatencyUpscaling::reflex_frame() {
 		// The frame-rate limit lives in the Reflex sleep. In a frame where that sleep did not run (a
 		// minimised window presents nothing, the sleep is suspended or disabled, the swapchain has no
 		// latency mode) the main loop would run uncapped, so the rest of the interval is waited here.
-		// Nothing is ever added to a sleep that did run (reflex/frame_limiter.h).
-		const reflex::FallbackLimit limit = reflex::fallback_frame_limit(slept, fps_interval_us_, frame_start_us_, steady_now_us());
-		if (limit.wait_us > 0) {
-			OS::get_singleton()->delay_usec(static_cast<int32_t>(limit.wait_us));
-		}
-		frame_start_us_ = limit.frame_start_us;
+		wait_out_frame_limit(slept);
 	}
 	sequencer.begin_simulation();
+}
+
+// Waits until the previous frame's start plus the limit's interval, unless the Reflex sleep ran
+// (nothing is ever added to a sleep that did run: reflex/frame_limiter.h).
+void LatencyUpscaling::wait_out_frame_limit(bool reflex_slept) {
+	const reflex::FallbackLimit limit = reflex::fallback_frame_limit(reflex_slept, fps_interval_us_, frame_start_us_, steady_now_us());
+	if (limit.wait_us > 0) {
+		OS::get_singleton()->delay_usec(static_cast<int32_t>(limit.wait_us));
+	}
+	frame_start_us_ = limit.frame_start_us;
 }
 
 void LatencyUpscaling::on_frame_pre_draw() {
@@ -418,8 +430,8 @@ void LatencyUpscaling::on_render_frame_end(int64_t frame_id) {
 
 // The *_changed signals. The DLSS status and the render size are compared every frame (three
 // integers); the Reflex and Frame Generation status texts every SLOW_STATUS_POLL_FRAMES frames, or
-// at once when `force_slow` (a setter just changed something they depend on).
-void LatencyUpscaling::emit_status_changes(bool force_slow) {
+// in this iteration when a setter zeroed slow_poll_countdown_ (it changed something they depend on).
+void LatencyUpscaling::emit_status_changes() {
 	const Upscaler &upscaler = Upscaler::get();
 	Vector2i render, target;
 	upscaler.sizes(render, target);
@@ -434,7 +446,7 @@ void LatencyUpscaling::emit_status_changes(bool force_slow) {
 			emit_signal("render_size_changed", render, target);
 		}
 	}
-	if (!force_slow && --slow_poll_countdown_ > 0) {
+	if (--slow_poll_countdown_ > 0) {
 		return;
 	}
 	slow_poll_countdown_ = SLOW_STATUS_POLL_FRAMES;
@@ -696,14 +708,22 @@ void LatencyUpscaling::update_frame_generation_request() {
 	const uint32_t num_frames = dlss::fg_num_frames_to_generate(mfg_multiplier_, max_frames);
 	if (on != fg_request_on_ || num_frames != fg_request_frames_) {
 		const bool lowered = fg_request_on_ && !on;
+		const bool raised = on && !fg_request_on_;
 		fg_request_on_ = on;
 		fg_request_frames_ = num_frames;
+		if (raised) {
+			// Before Frame Generation is switched on: DLSS-G requires Reflex, so from here on the
+			// Streamline Reflex device applies mode Off as On.
+			reflex::ReflexFeature::get().set_frame_generation_requested(true);
+		}
 		Upscaler::get().set_frame_generation(on, num_frames);
 		if (lowered) {
 			// Frame Generation's options only reach Streamline from inside the DLSS evaluation. When the
 			// request is lowered because that evaluation stopped, nothing would switch it off: send the
 			// "off" once on the render thread (a no-op if an evaluation got there first).
 			RenderingServer::get_singleton()->call_on_render_thread(callable_mp(this, &LatencyUpscaling::flush_frame_generation_off));
+			// Frame Generation is off again: the player's Reflex mode counts, Off included.
+			reflex::ReflexFeature::get().set_frame_generation_requested(false);
 		}
 	}
 }

@@ -191,6 +191,9 @@ public:
 	// Phase 3: Streamline calls this once it has loaded and resolved sl.reflex / sl.pcl (RTX only),
 	// handing over the resolved functions so a SlReflexDevice can drive Reflex; released at shutdown.
 	void enable_streamline_reflex(const SlReflexApi &api);
+	// Phase 3: the addon's Frame Generation request went on or off (main thread). While it is on the
+	// Streamline Reflex device applies mode Off as On (DLSS-G requires Reflex); a no-op for LL2.
+	void set_frame_generation_requested(bool requested);
 	void disable_streamline_reflex();
 	std::shared_ptr<SlReflexDevice> streamline_device(); // null until enable_streamline_reflex
 
@@ -212,6 +215,7 @@ private:
 	std::string disabled_reason_ = "the Vulkan hook was not installed";
 	std::vector<std::string> hidden_extensions_; // test knob (debug builds)
 	bool fg_permitted_ = false; // Phase 3: Reflex runs through Streamline's sl.reflex, not LL2
+	bool fg_requested_ = false; // Phase 3: Frame Generation is requested right now
 	SleepMode mode_;
 	bool any_device_ = false;
 	std::string decline_reason_; // why the first device could not use Reflex

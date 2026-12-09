@@ -52,6 +52,17 @@ Size render_size_for(Size output, Quality mode);
 // otherwise the root viewport's current size decides.
 Size decision_target_size(Size root, Size sampled_target, Size root_at_sample);
 
+// Why the upscaler gives the root viewport back, and whether the sampled target size survives it.
+// It must survive Auto switching off: with a stretched viewport (stretch mode "viewport", base size
+// below 1920x1080) in a window of 1080p or more, the window's size says "upscale" and the render
+// buffers' real target size says "off". If the give-back forgot the sample, the next decision would
+// use the window's size again, take over again, sample again, give back again: a loop every few
+// frames. Kept, the sample holds Auto off until the root viewport's size changes
+// (decision_target_size). An explicit disable, a failure and the shutdown end what the sample
+// described, so it is dropped there.
+enum class GiveBack { AutoOff, Disabled, Failed, Shutdown };
+bool keep_target_sample(GiveBack reason);
+
 const char *quality_name(Quality mode); // "Auto", "DLAA", "Quality", ...
 const char *preset_name(Preset preset); // "Default", "J", ...
 

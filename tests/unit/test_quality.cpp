@@ -100,3 +100,59 @@ TEST(quality_render_size_for_resolves_auto) {
 	CHECK_EQ(render_size_for(Size{ 1280, 720 }, Quality::Auto).width, 1280u);
 	CHECK_EQ(render_size_for(Size{ 1280, 720 }, Quality::Auto).height, 720u);
 }
+
+namespace {
+
+// update()'s decision for Auto, iterated as the Upscaler does it: decide with the kept sample, take
+// over, sample the render buffers' real target size on the first upscaled frame, give back when Auto
+// says off. Returns the number of takeovers in `iterations`.
+int auto_takeovers(Size window, Size real_target, bool keep_sample_on_give_back, int iterations) {
+	Size sampled{}, root_at_sample{};
+	bool applied = false;
+	int takeovers = 0;
+	for (int i = 0; i < iterations; ++i) {
+		if (applied) { // a frame was upscaled since the last decision
+			sampled = real_target;
+			root_at_sample = window;
+		}
+		Quality mode = Quality::Auto;
+		const bool on = resolve_auto(decision_target_size(window, sampled, root_at_sample), mode);
+		if (on && !applied) {
+			applied = true;
+			++takeovers;
+		} else if (!on && applied) {
+			applied = false;
+			if (!keep_sample_on_give_back) {
+				sampled = Size{};
+				root_at_sample = Size{};
+			}
+		}
+	}
+	return takeovers;
+}
+
+} // namespace
+
+TEST(quality_auto_with_a_stretched_viewport_does_not_loop) {
+	// Stretch mode "viewport" with Godot's default base size in a 1080p (or larger) window: the
+	// window says "upscale", the render target says "off".
+	const Size window{ 1920, 1080 };
+	const Size base{ 1152, 648 };
+	CHECK(keep_target_sample(GiveBack::AutoOff));
+	// One takeover finds out; then the kept sample holds Auto off for as long as the window stays.
+	CHECK_EQ(auto_takeovers(window, base, keep_target_sample(GiveBack::AutoOff), 300), 1);
+	CHECK_EQ(auto_takeovers(Size{ 3840, 2160 }, base, true, 300), 1);
+	// What dropping the sample on that give-back did: take over, sample, give back, for ever.
+	CHECK(auto_takeovers(window, base, false, 300) >= 100);
+	// Root at 1080p or more, sample below, root unchanged after the give-back: stays off.
+	Quality mode = Quality::Auto;
+	CHECK(!resolve_auto(decision_target_size(window, base, window), mode));
+	// The window changes: the sample no longer counts, the new size gets its chance (once).
+	CHECK(resolve_auto(decision_target_size(Size{ 2560, 1440 }, base, window), mode));
+	// A real 1080p target keeps running: one takeover, no give-back.
+	CHECK_EQ(auto_takeovers(window, window, true, 300), 1);
+	// An explicit disable, a failure and the shutdown end what the sample described.
+	CHECK(!keep_target_sample(GiveBack::Disabled));
+	CHECK(!keep_target_sample(GiveBack::Failed));
+	CHECK(!keep_target_sample(GiveBack::Shutdown));
+}

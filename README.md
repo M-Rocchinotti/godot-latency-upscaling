@@ -36,7 +36,7 @@ the addon installs in front of Godot at start-up.
 | Feature | Status | Notes |
 |---|---|---|
 | NVIDIA Reflex Low Latency: Off / On / On + Boost | done | `VK_NV_low_latency2`, default On |
-| Reflex frame-rate limiter | done | driver-paced, replaces `Engine.max_fps`; in frames without a Reflex sleep (a minimised window) the addon waits itself, so the limit still holds |
+| Reflex frame-rate limiter | done | driver-paced where Reflex runs, replaces `Engine.max_fps`; in frames without a Reflex sleep (a minimised window) and on a GPU or driver without Reflex the addon waits itself, so the limit holds everywhere |
 | Latency markers (simulation, render submit, present, input, flash) | done | every frame, all modes |
 | Latency measurements (`vkGetLatencyTimingsNV`) | done | the singleton's `get_latency_stats()` (reach it through `Engine`, see Usage) |
 | Reflex Flash Indicator marker on left clicks | done | the driver decides whether to draw it |
@@ -193,7 +193,7 @@ Settings are resolved in this order (later wins):
 | `general/enabled` | `true` | `false`: the Vulkan hook is not installed (restart needed) |
 | `general/enable_in_editor` | `false` | Reflex in the editor process itself (restart needed) |
 | `reflex/mode` | `1` (On) | 0 Off, 1 On, 2 On + Boost |
-| `reflex/fps_limit` | `0` | frame-rate limit applied by the Reflex sleep; 0 (none) or 10 to 1000, fractions allowed (59.94). A value between 0 and 10 is raised to 10, with a warning; anything else outside the range is rejected |
+| `reflex/fps_limit` | `0` | frame-rate limit: applied by the Reflex sleep where Reflex runs, by a plain wait of the addon otherwise (no NVIDIA GPU, a driver without `VK_NV_low_latency2`, a minimised window). Not applied where the addon does not act on the process: with `general/enabled` off, and in the editor unless `general/enable_in_editor` is on. 0 (none) or 10 to 1000, fractions allowed (59.94). A value between 0 and 10 is raised to 10, with a warning; anything else outside the range is rejected |
 | `reflex/flash_indicator_marker` | `true` | send the flash marker on left mouse clicks |
 | `overlay/enabled` | `false` | show the latency overlay in games |
 | `dlss/enabled` | `true` | DLSS where available; the runtime is only loaded when this is on at startup |
@@ -314,7 +314,7 @@ func _ready() -> void:
 | Member | Description |
 |---|---|
 | `reflex_mode` (`REFLEX_MODE_OFF`, `_ON`, `_ON_BOOST`) | Reflex Low Latency mode |
-| `reflex_fps_limit: float` | frame-rate limit applied by the Reflex sleep: 0 = none, else 10 to 1000 (fractions allowed); a value between 0 and 10 is raised to 10. In frames without a Reflex sleep (a minimised window, a suspended sleep) the addon waits itself |
+| `reflex_fps_limit: float` | frame-rate limit applied by the Reflex sleep: 0 = none, else 10 to 1000 (fractions allowed); a value between 0 and 10 is raised to 10. In frames without a Reflex sleep (a minimised window, a suspended sleep) and without a Reflex device at all (not an NVIDIA GPU, an old driver) the addon waits itself, so it can replace `Engine.max_fps` on every machine; not applied with `general/enabled` off or in the editor without `enable_in_editor` |
 | `overlay_visible: bool` | the latency overlay |
 | `is_reflex_supported() -> bool` | the device has `VK_NV_low_latency2` enabled |
 | `is_reflex_active() -> bool` | the window swapchain runs in latency mode |
@@ -429,15 +429,17 @@ is elevated and the Vulkan loader would ignore `VK_ADD_LAYER_PATH`; `build/tools
 (`build.cmd medium_launcher`) starts Godot with a copy of its token lowered to medium integrity.
 
 `run_all.py` reports skipped checks as SKIP, never as PASS, and fails on any skip that is not
-explicitly allowed (only five are, each with its reason in `ALLOWED_SKIPS`: Godot 4.7.2's own D3D12
+explicitly allowed (only six are, each with its reason in `ALLOWED_SKIPS`: Godot 4.7.2's own D3D12
 crash here, its crash with a second native window under the separate render thread, NVIDIA's real
 archive, which the tests never download (with a copy in `build/cache/nvidia/` it is installed
 against the lock too), the Streamline pass-through validation run, which needs the fetched runtime,
-and the upscaler's "Auto across a resize" check, which needs a display of at least 1920x1080).
+and the upscaler's "Auto across a resize" and "Auto with a stretched viewport" checks, which need a
+display of at least 1920x1080).
 Suites added with 1.0.0: `upscaler (lifecycle)` and `upscaler (pipeline failure)`
 (`tests/upscaler_lifecycle_run.gd`: takeover and give-back, the size queries and signals, no 3D
-camera, a forced pipeline failure), and in `reflex` the frame-rate limit with a minimised window
-and the new latency statistics.
+camera, a forced pipeline failure), `frame-rate limit without Reflex` (`tests/fps_limit_run.gd`:
+the limit with the Reflex extension hidden, and no limit with the addon disabled), and in `reflex`
+the frame-rate limit with a minimised window and the new latency statistics.
 
 Engine path: `GODOT_BIN` or one line in `tools/.godot_path` (use the `_console.exe`). Vulkan SDK for
 the validation suite: `VULKAN_SDK` or `tools/.vulkan_sdk_path`. In an elevated shell the Vulkan
@@ -571,9 +573,9 @@ frame (2x) on a GeForce RTX 40 series (Ada), and **Multi Frame Generation (MFG)*
 (3x / 4x) on an RTX 50 series (Blackwell) — up to **6x** on the RTX 5080 tested here. It raises the
 displayed frame rate but **not** input responsiveness, so NVIDIA requires Reflex to stay on while FG
 is on; where FG is permitted the addon drives Reflex through Streamline's `sl.reflex` instead of its
-direct `VK_NV_low_latency2` path, and Reflex mode **Off is applied as On** there (`reflex_mode`
-still reads Off; `get_status()["reflex"]` shows `requested_mode` and
-`mode_raised_for_frame_generation`). FG runs on the same DLSS Super Resolution / DLAA path the addon
+direct `VK_NV_low_latency2` path, and **while Frame Generation is on**, Reflex mode **Off is applied
+as On** (`reflex_mode` still reads Off; `get_status()["reflex"]` shows `requested_mode` and
+`mode_raised_for_frame_generation`). With Frame Generation switched off, Off is Off again. FG runs on the same DLSS Super Resolution / DLAA path the addon
 already upscales, so DLSS SR or DLAA must really be upscaling frames. It is most useful above a
 reasonable base frame rate (NVIDIA suggests roughly 60 fps before FG).
 
@@ -761,7 +763,7 @@ DLSS Super Resolution (the Frame Generation DLLs are NVIDIA's binaries under the
 | "unavailable: the NVIDIA Frame Generation runtime files are missing: ..." | The runtime folder lacks the named files (an install from before Frame Generation, or an export without them). Fetch the runtime again (see [DLSS: the NVIDIA runtime](#dlss-the-nvidia-runtime)) and restart; Reflex and DLSS Super Resolution are unaffected |
 | "unavailable: Frame Generation needs the default render thread model" | Godot runs with a separate render thread (`--render-thread separate` or `rendering/driver/threads/thread_model`). Frame Generation needs the default model; Reflex and DLSS Super Resolution work in both |
 | Frame Generation goes off in menus | Expected: it is switched off while nothing is upscaled (a 2D menu without a 3D camera) and comes back with the next upscaled frames |
-| `reflex_mode` is Off but Reflex stays on with Frame Generation | Where Frame Generation is permitted, Off is applied as On: DLSS Frame Generation requires Reflex. `get_status()["reflex"]["mode_raised_for_frame_generation"]` says so |
+| `reflex_mode` is Off but Reflex stays on with Frame Generation | While Frame Generation is on, Off is applied as On: DLSS Frame Generation requires Reflex. `get_status()["reflex"]["mode_raised_for_frame_generation"]` says so; it is false, and Off is really Off, as soon as Frame Generation is off |
 | The HUD smears / ghosts on generated frames | Present-only Frame Generation (the default without a UI layer). Render the HUD on a transparent `SubViewport` and hand both layers to `set_hudless_source()` / `set_ui_layer()` each frame; `is_frame_generation_recomposing()` then reports when the clean path engaged (see [Frame Generation](#frame-generation-phase-3)) |
 | Streaks of the previous view for a frame after a teleport or a scene change | The automatic detection only sees camera switches and turns / moves past `dlss/cut_angle_degrees` / `dlss/cut_distance` in one frame: call `reset_dlss_history()` on that frame, or lower the thresholds |
 | The log shows `Hook sl.common:Vulkan:CmdBindPipeline` (also `CmdBindDescriptorSets`, `BeginCommandBuffer`) `is NOT supported, plugin will not function properly` | Expected with Streamline 2.14.1 on Vulkan, harmless: `sl.common` asks for these command-state hooks, Streamline's Vulkan plugin manager does not provide them, and the addon does not use that tracking (it re-binds Godot's state itself). See `docs/ARCHITECTURE.md` 7.3 |

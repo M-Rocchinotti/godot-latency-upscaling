@@ -73,16 +73,23 @@ struct SlReflexApi {
 bool to_pcl_marker(Marker marker, sl::PCLMarker &out);
 // Maps the Reflex mode to Streamline's ReflexMode.
 sl::ReflexMode to_sl_reflex_mode(ReflexMode mode);
-// The mode SlReflexDevice applies for a requested one. The device exists only while Frame Generation
-// drives Reflex through sl.reflex, and NVIDIA requires Reflex to be on with DLSS-G, so Off becomes On
-// (low latency); On and On + Boost are kept.
-ReflexMode frame_generation_reflex_mode(ReflexMode requested);
+// The mode SlReflexDevice applies for a requested one. NVIDIA requires Reflex to be on with DLSS-G,
+// so while Frame Generation is requested (`frame_generation_requested`: the addon asks the backend to
+// generate frames right now) Off becomes On (low latency). Without that request Off is Off: the
+// device also exists in a run where Frame Generation was merely permitted at startup and the player
+// has it switched off, and there the player's choice counts. On and On + Boost are always kept.
+ReflexMode frame_generation_reflex_mode(ReflexMode requested, bool frame_generation_requested);
 
 class SlReflexDevice final : public MarkerSink, public ReflexDevice {
 public:
-	// `mode` is applied immediately (slReflexSetOptions; Off as low latency, see
-	// frame_generation_reflex_mode). The requested mode stays readable in state().requested_mode.
-	SlReflexDevice(const SlReflexApi &api, const SleepMode &mode);
+	// `mode` is applied immediately (slReflexSetOptions; Off as low latency while Frame Generation is
+	// requested, see frame_generation_reflex_mode). The requested mode stays readable in
+	// state().requested_mode.
+	SlReflexDevice(const SlReflexApi &api, const SleepMode &mode, bool frame_generation_requested = false);
+
+	// The Frame Generation request changed (main thread, from where the request is pushed to the
+	// backend): the options are applied again when that changes what mode Off stands for.
+	void set_frame_generation_requested(bool requested);
 
 	// --- ReflexDevice ---
 	FrameSequencer &sequencer() override { return sequencer_; }
@@ -104,8 +111,8 @@ private:
 	std::mutex mutex_;
 	SleepMode mode_;
 	bool options_applied_ = false;
-	bool mode_raised_ = false; // Off requested, low latency applied
-	bool raise_logged_ = false;
+	bool fg_requested_ = false; // Frame Generation is requested right now
+	bool mode_raised_ = false; // Off requested, low latency applied (only while fg_requested_)
 	std::string options_error_;
 	Counters counters_;
 	FrameSequencer sequencer_{ *this };

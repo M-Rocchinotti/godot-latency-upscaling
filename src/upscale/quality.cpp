@@ -62,6 +62,10 @@ Size decision_target_size(Size root, Size sampled_target, Size root_at_sample) {
 	return sampled && root_unchanged ? sampled_target : root;
 }
 
+bool keep_target_sample(GiveBack reason) {
+	return reason == GiveBack::AutoOff;
+}
+
 const char *quality_name(Quality mode) {
 	switch (mode) {
 		case Quality::Auto:

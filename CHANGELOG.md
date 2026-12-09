@@ -13,14 +13,16 @@ default render thread model.
 
 ### Verification
 
-- C++ unit tests: 173 passed, 0 failed.
+- C++ unit tests: 175 passed, 0 failed.
 - The full engine suite (`python tests/run_all.py`) on the development machine, a GTX 1080:
-  "16 suites passed, 0 failed, 3 skipped (3 allowed)", 2026-12-09. Among them: reflex 62 checks
+  "17 suites passed, 0 failed, 4 skipped (4 allowed)", 2026-12-09. Among them: reflex 62 checks
   (58 under the separate render thread), the upscaler suites with the reference upscaler (34 / 38 /
-  8 / 3 checks, the new life cycle 22 and pipeline failure 6), the runtime install (25 Python tests,
+  8 / 3 checks, the new life cycle 22 and pipeline failure 6), the frame-rate limit without a
+  Reflex device (33.4 ms per frame at a 30 fps limit; unlimited with the addon disabled), the runtime install (25 Python tests,
   46 dialog checks), the validation layer with nothing caused by the addon, portable 10, package 8.
-  The three allowed skips: Godot's own D3D12 crash on this machine, its crash with a second native
-  window under the separate render thread, and "Auto across a resize" (the display is 1024x768).
+  The four allowed skips: Godot's own D3D12 crash on this machine, its crash with a second native
+  window under the separate render thread, and "Auto across a resize" and "Auto with a stretched
+  viewport" (the display is 1024x768; both decisions are unit-tested).
 - Reflex really runs on that machine; DLSS and Frame Generation do not. The DLSS / Frame Generation
   changes below are covered by unit tests of their decision logic and by code review, and have
   **not been re-run on an RTX GPU since 0.3.0**: the present markers for `sl.pcl` in Frame
@@ -89,10 +91,15 @@ default render thread model.
   needs the default render thread model").
 - Frame Generation is requested only while DLSS really upscales frames, so it switches off in a
   menu without a 3D camera and on again afterwards.
-- Reflex mode Off is applied as On while Reflex runs through `sl.reflex` for Frame Generation
-  (NVIDIA requires Reflex with DLSS-G); `reflex_mode` still reads what was set.
+- Reflex mode Off is applied as On while Frame Generation is on (NVIDIA requires Reflex with
+  DLSS-G); `reflex_mode` still reads what was set. With Frame Generation switched off, Off reaches
+  `sl.reflex` as Off, also in a run where Frame Generation was permitted at startup.
 - A suspended Reflex sleep (three timeouts in a row) is retried with one real sleep every 5 s and
-  resumes when the driver answers; before, only a new window swapchain resumed it.
+  resumes when the driver answers; before, only a new window swapchain resumed it. A driver that
+  stays stalled therefore costs one 250 ms retry every 5 s while the sleep is suspended.
+- `reflex/fps_limit` / `reflex_fps_limit` also holds without a Reflex device (not an NVIDIA GPU, a
+  driver without `VK_NV_low_latency2`): the addon then waits itself. It is not applied with
+  `general/enabled` off, nor in the editor without `general/enable_in_editor`.
 - Windows exports carry the NVIDIA runtime only for x86_64 presets and only while
   `general/enabled` and `dlss/enabled` are on; the export check also warns when the plugin is
   disabled and the runtime is not installed.
@@ -118,8 +125,10 @@ default render thread model.
   upscaling stops without a further evaluation (DLSS-G kept interpolating stale frames);
   PRESENT_START / PRESENT_END are sent to `sl.pcl` around the present through a pass-through hook;
   "Quadro RTX 4000 / 5000 / 6000 / 8000" (Turing) are no longer taken for RTX 40 / 50 series; a
-  HUD-less or UI texture RID the game freed is not looked up every frame (an engine error each
-  time), and neither is looked up while Frame Generation is off.
+  HUD-less or UI texture RID that does not resolve (not allocated yet, or freed by the game) is
+  looked up again after 30 frames, then at doubling intervals up to 960 frames, and at once when
+  the game sets it anew or Frame Generation is switched on, instead of every frame (an engine
+  error each time for a freed one); neither is looked up while Frame Generation is off.
 - Reflex: the frame-rate limit holds in frames without a Reflex sleep (a minimised window ran
   uncapped); the timeout counter shared between the sleeping thread and the swapchain re-creation
   is atomic; an error during a suspended sleep's retry disables the sleep for good, as any other
